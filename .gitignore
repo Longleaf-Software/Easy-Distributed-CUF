@@ -1,0 +1,10 @@
+# Build trees and install stages
+build*/
+stage*/
+# FORD output
+docs/ford_output/
+# Editor litter
+*~
+*.swp
+# Fortran module files from ad-hoc compiles
+*.mod
