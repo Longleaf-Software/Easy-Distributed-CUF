@@ -1,0 +1,60 @@
+NOTICE
+======
+
+This project, easy-distributed-cuf (short name and identifier prefix "edc"),
+is a multi-GPU scaling framework for CUDA Fortran, built on NVIDIA(R)
+NCCL(TM). It is an independent work and is NOT affiliated with, sponsored
+by, or endorsed by NVIDIA Corporation.
+
+Third-party components this framework links against. None of their source
+is compiled into or redistributed with this library (see item 3 and the
+provenance note below).
+
+1. NVIDIA Collective Communications Library (NCCL)
+   Copyright (c) 2015-2026, NVIDIA CORPORATION & AFFILIATES. All rights
+   reserved.
+   Licensed under the BSD-3-Clause license (see the LICENSE.txt shipped with
+   NCCL in the NVIDIA HPC SDK, e.g.
+   <hpc_sdk>/Linux_x86_64/<ver>/comm_libs/nccl/LICENSE.txt — on HPC SDK
+   26.5 this resolves to comm_libs/13.2/nccl/LICENSE.txt).
+
+2. NVIDIA HPC SDK redistributable runtime libraries (CUDA runtime, NVML,
+   HPC-X MPI, Fortran runtime), and, when the optional cuDecomp backend is
+   enabled, NVIDIA cuTENSOR (linked via -cudalib=cutensor) and NVIDIA
+   NVSHMEM (linked only when the cuDecomp install is NVSHMEM-enabled —
+   detected from the install; located via EDC_NVSHMEM_ROOT).
+   Copyright (c) NVIDIA CORPORATION & AFFILIATES.
+   Covered by the NVIDIA Software License Agreement accompanying the NVIDIA
+   HPC SDK, which permits redistribution of designated redistributable
+   libraries as part of a licensee application:
+   <hpc_sdk>/Linux_x86_64/<ver>/compilers/license/LICENSE.txt (the SDK's
+   top-level SLA; verified present on HPC SDK 26.5). NVSHMEM additionally
+   ships its own license file at
+   <hpc_sdk>/Linux_x86_64/<ver>/comm_libs/nvshmem/LICENSE (26.5:
+   comm_libs/13.2/nvshmem/LICENSE; verified present). cuTENSOR ships no
+   separate license file in the HPC SDK 26.5 tree (checked 2026-08-18:
+   math_libs/13.2 carries only headers and libraries), so it is covered by
+   the top-level SLA cited above.
+
+3. NVIDIA cuDecomp — OPTIONAL component
+   Copyright (c) 2022-2025 NVIDIA CORPORATION & AFFILIATES.
+   Licensed under the Apache License, Version 2.0
+   (http://www.apache.org/licenses/LICENSE-2.0).
+   Linked only when the library is configured with EDC_WITH_CUDECOMP=ON;
+   the user builds it from https://github.com/NVIDIA/cuDecomp with
+   tools/build_cudecomp.sh (validated at pin 2fbb33b); it is not
+   redistributed with this repository.
+
+Provenance note. The halo pack kernel (src/edc_halo_pack.cuf,
+src/edc_halo_pack_cores.inc) re-implements, in CUDA Fortran, the batched 3D
+strided-copy design (indexing scheme and launch heuristic) studied in
+NVIDIA cuDecomp, Copyright (c) 2022-2025 NVIDIA CORPORATION & AFFILIATES,
+Apache-2.0 (http://www.apache.org/licenses/LICENSE-2.0). No cuDecomp source
+is compiled into this library.
+
+Trademarks: NVIDIA, the NVIDIA logo, CUDA, and NCCL are trademarks and/or
+registered trademarks of NVIDIA Corporation in the U.S. and other countries.
+They are used here only to accurately describe interoperability ("built on
+NVIDIA(R) NCCL(TM)"); no endorsement is implied. Per NVIDIA's trademark
+guidelines, NVIDIA marks must not be incorporated into this project's public
+name; easy-distributed-cuf / edc contain no NVIDIA mark.

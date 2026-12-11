@@ -1,0 +1,500 @@
+module edc_probe
+  !! The init-time interconnect probe — a permanent part of communicator
+  !! creation, not a workaround. On a throwaway NCCL clique it
+  !! measures: (1) grouped sendrecv-ring bandwidth at 4 MB and 64 MB
+  !! real64 (1 warmup + 5 reps, best per size), (2) one 64 MB allreduce
+  !! bus-bandwidth figure, and (3) an fp64 correctness round-trip that
+  !! verifies EVERY element (silent-corruption defense per NVIDIA's P2P
+  !! advisory: allreduce of distinct per-rank constants + sendrecv of a
+  !! linear ramp). The fallback policy (NCCL_MIN_NCHANNELS default,
+  !! corruption warning) is applied by the communicator wiring, not here.
+  !!
+  !! Error discipline: every NCCL and
+  !! CUDA return code inside the measurement/correctness stages is
+  !! checked. An infrastructure failure (a call returning an error)
+  !! reports through stat/errmsg with res%ran=.false. — it is NEVER
+  !! conflated with data corruption, which is only declared when every
+  !! call succeeded and the verified values are wrong. All early exits
+  !! tear down whatever streams/communicators were already created.
+  !!
+  !! Uses raw NCCL handles (not type(communicator)) so the communicator
+  !! module can depend on this one without a cycle.
+  use cudafor
+  use nccl, only: ncclComm, ncclResult, ncclSuccess, ncclSum, ncclFloat64, &
+                  ncclCommInitAll, ncclCommFinalize, ncclCommDestroy, ncclGroupStart, &
+                  ncclGroupEnd, ncclAllReduce, ncclSend, ncclRecv
+  use edc_kinds
+  use edc_env, only: env_value
+  implicit none
+  private
+
+  public :: probe_result, run_probe, run_peer_copy_check
+
+  type :: probe_result
+    real    :: bw_gbs_4mb   = -1.0  !! ring aggregate GB/s, 4 MB messages
+    real    :: bw_gbs_64mb  = -1.0  !! ring aggregate GB/s, 64 MB messages
+    real    :: busbw_gbs_ar = -1.0  !! allreduce busbw, 64 MB (nccl-tests formula)
+    logical :: correctness_ok = .false.
+    logical :: ran = .false.
+  end type probe_result
+
+  ! Private per-rank device buffers (device-allocatable components let the
+  ! probe scale to any clique size).
+  type :: devbuf
+    real(8), device, allocatable :: s(:), r(:)
+  end type devbuf
+
+contains
+
+  subroutine run_probe(devices, res, verbose, stat, errmsg)
+    !! Probe the clique defined by `devices`. Completes in well under 2 s
+    !! for a 2-GPU PCIe pair.
+    integer,            intent(in)            :: devices(:)
+    type(probe_result), intent(out)           :: res
+    logical,            intent(in),  optional :: verbose
+    integer,            intent(out), optional :: stat
+    character(*),       intent(out), optional :: errmsg
+
+    type(ncclComm),            allocatable :: comms(:)
+    integer(cuda_stream_kind), allocatable :: streams(:)
+    type(devbuf),              allocatable :: bufs(:)
+    real(8),                   allocatable :: h(:)
+    type(ncclResult) :: rc
+    integer :: n, i, k, istat
+    logical :: vb, comms_live, stage_ok
+    integer :: nstreams
+    ! worst-failure capture for the check() policy
+    type(ncclResult)  :: bad_rc
+    integer           :: bad_istat
+    character(64)     :: bad_where
+    integer, parameter :: COUNT_4MB  = 524288      ! 4 MiB of real64
+    integer, parameter :: COUNT_64MB = 8388608     ! 64 MiB of real64
+    integer, parameter :: COUNT_CORR = 1048576     ! 8 MiB correctness payload
+    real(8) :: expected
+
+    vb = .false.
+    if (present(verbose)) vb = verbose
+    n = size(devices)
+    if (present(stat))   stat = 0
+    if (present(errmsg)) errmsg = ''
+    if (n < 2) return    ! nothing to probe on a single-GPU clique
+
+    comms_live = .false.
+    nstreams   = 0
+    bad_rc     = ncclSuccess
+    bad_istat  = cudaSuccess
+    bad_where  = ''
+
+    allocate(comms(n), streams(n), bufs(n))
+    do i = 1, n
+      istat = cudaSetDevice(devices(i))
+      if (istat == cudaSuccess) istat = cudaStreamCreate(streams(i))
+      if (istat /= cudaSuccess) then
+        call teardown()
+        call check_cuda(istat, 'probe/stream setup', i-1, stat, errmsg)
+        return
+      end if
+      nstreams = i
+    end do
+    rc = ncclCommInitAll(comms, n, devices)
+    if (rc /= ncclSuccess) then
+      call teardown()
+      call check(rc, 'probe/ncclCommInitAll', -1, stat, errmsg)
+      return
+    end if
+    comms_live = .true.
+
+    ! ---- bandwidth: grouped sendrecv ring, best of 5 after 1 warmup ----
+    call ring_bandwidth(COUNT_4MB,  res%bw_gbs_4mb, stage_ok)
+    if (.not. stage_ok) then
+      call fail_stage(stat, errmsg)
+      return
+    end if
+    if (vb) print '(a,f8.2,a)', '   sendrecv ring  4 MB: ', res%bw_gbs_4mb, ' GB/s (aggregate)'
+    call ring_bandwidth(COUNT_64MB, res%bw_gbs_64mb, stage_ok)
+    if (.not. stage_ok) then
+      call fail_stage(stat, errmsg)
+      return
+    end if
+    if (vb) print '(a,f8.2,a)', '   sendrecv ring 64 MB: ', res%bw_gbs_64mb, ' GB/s (aggregate)'
+
+    ! ---- allreduce busbw at 64 MB: busbw = bytes * 2(n-1)/n / t ----
+    call allreduce_busbw(COUNT_64MB, res%busbw_gbs_ar, stage_ok)
+    if (.not. stage_ok) then
+      call fail_stage(stat, errmsg)
+      return
+    end if
+    if (vb) print '(a,f8.2,a)', '   allreduce 64 MB busbw: ', res%busbw_gbs_ar, ' GB/s'
+
+    ! ---- correctness: EVERY element verified on every rank. Declared
+    !      corrupt ONLY when every call succeeded and values are wrong. ----
+    res%correctness_ok = .true.
+    allocate(h(COUNT_CORR))
+
+    ! (a) allreduce of distinct per-rank constants: exact sum n(n+1)/2
+    do i = 1, n
+      istat = cudaSetDevice(devices(i))
+      call note_istat(istat, 'probe/correctness setDevice')
+      call realloc_bufs(i, COUNT_CORR)
+      bufs(i)%s = real(i, 8)          ! rank r holds r+1
+      bufs(i)%r = 0.0_8
+    end do
+    rc = ncclGroupStart()
+    call note_rc(rc, 'probe/correctness groupStart')
+    do i = 1, n
+      istat = cudaSetDevice(devices(i))
+      rc = ncclAllReduce(bufs(i)%s(1:COUNT_CORR), bufs(i)%r(1:COUNT_CORR), &
+                         COUNT_CORR, ncclFloat64, ncclSum, comms(i), streams(i))
+      call note_rc(rc, 'probe/correctness allreduce')
+    end do
+    rc = ncclGroupEnd()
+    call note_rc(rc, 'probe/correctness groupEnd')
+    call sync_all()
+    if (failed()) then
+      call fail_stage(stat, errmsg)
+      return
+    end if
+    expected = real(n*(n+1)/2, 8)
+    do i = 1, n
+      istat = cudaSetDevice(devices(i))
+      h = bufs(i)%r
+      do k = 1, COUNT_CORR
+        if (h(k) /= expected) then
+          res%correctness_ok = .false.
+          if (vb) print '(a,i0,a,i0,a,es22.15,a,es22.15)', &
+            '   CORRUPTION: allreduce rank ', i-1, ' element ', k, &
+            ' = ', h(k), ' expected ', expected
+          exit
+        end if
+      end do
+    end do
+    if (vb) print '(a,l1)', '   correctness (allreduce constants, every element): ', &
+                  res%correctness_ok
+
+    ! (b) sendrecv ring of a linear ramp: rank r sends (r+1)*k
+    ! (explicit loop, NOT an array constructor: nvfortran places large
+    ! constructor temporaries in the stack frame at procedure ENTRY, and an
+    ! 8 MB temp overflows the default 8 MB stack — discovered convention.)
+    do i = 1, n
+      istat = cudaSetDevice(devices(i))
+      do k = 1, COUNT_CORR
+        h(k) = real(k, 8) * real(i, 8)
+      end do
+      bufs(i)%s = h
+      bufs(i)%r = 0.0_8
+    end do
+    rc = ncclGroupStart()
+    call note_rc(rc, 'probe/ramp groupStart')
+    do i = 1, n
+      istat = cudaSetDevice(devices(i))
+      rc = ncclSend(bufs(i)%s(1:COUNT_CORR), COUNT_CORR, ncclFloat64, &
+                    mod(i, n), comms(i), streams(i))
+      call note_rc(rc, 'probe/ramp send')
+      rc = ncclRecv(bufs(i)%r(1:COUNT_CORR), COUNT_CORR, ncclFloat64, &
+                    mod(i-2+n, n), comms(i), streams(i))
+      call note_rc(rc, 'probe/ramp recv')
+    end do
+    rc = ncclGroupEnd()
+    call note_rc(rc, 'probe/ramp groupEnd')
+    call sync_all()
+    if (failed()) then
+      call fail_stage(stat, errmsg)
+      return
+    end if
+    do i = 1, n
+      istat = cudaSetDevice(devices(i))
+      h = bufs(i)%r
+      block
+        integer :: src1   ! 1-based index of the source rank
+        src1 = mod(i-2+n, n) + 1
+        do k = 1, COUNT_CORR
+          if (h(k) /= real(k,8)*real(src1,8)) then
+            res%correctness_ok = .false.
+            if (vb) print '(a,i0,a,i0,a,es22.15,a,es22.15)', &
+              '   CORRUPTION: ramp rank ', i-1, ' element ', k, &
+              ' = ', h(k), ' expected ', real(k,8)*real(src1,8)
+            exit
+          end if
+        end do
+      end block
+    end do
+    if (vb) print '(a,l1)', '   correctness (sendrecv ramp, every element): ', &
+                  res%correctness_ok
+
+    ! Fault injection for the test suite (documented as test-only):
+    ! EDC_PROBE_INJECT=inproc:corrupt makes THIS probe report corruption
+    ! after a genuine pass, so the fail-hard path can be exercised on a
+    ! healthy host. The child probe honours the child:* values instead.
+    if (env_value('EDC_PROBE_INJECT') == 'inproc:corrupt') then
+      res%correctness_ok = .false.
+      if (vb) print '(a)', '   (EDC_PROBE_INJECT=inproc:corrupt: verdict forced to corrupt)'
+    end if
+
+    res%ran = .true.
+    call teardown()
+
+  contains
+
+    subroutine note_rc(rc_in, where)
+      !! Record the first NCCL failure of the current stage.
+      type(ncclResult), intent(in) :: rc_in
+      character(*),     intent(in) :: where
+      if (rc_in /= ncclSuccess .and. bad_rc == ncclSuccess) then
+        bad_rc = rc_in
+        bad_where = where
+      end if
+    end subroutine note_rc
+
+    subroutine note_istat(istat_in, where)
+      !! Record the first CUDA failure of the current stage.
+      integer,      intent(in) :: istat_in
+      character(*), intent(in) :: where
+      if (istat_in /= cudaSuccess .and. bad_istat == cudaSuccess) then
+        bad_istat = istat_in
+        if (bad_rc == ncclSuccess) bad_where = where
+      end if
+    end subroutine note_istat
+
+    function failed() result(bad)
+      logical :: bad
+      bad = (bad_rc /= ncclSuccess) .or. (bad_istat /= cudaSuccess)
+    end function failed
+
+    subroutine fail_stage(stat, errmsg)
+      !! Infrastructure failure: tear down, report through the policy,
+      !! leave res%ran=.false. and bandwidth/correctness at sentinels.
+      integer,      intent(out), optional :: stat
+      character(*), intent(out), optional :: errmsg
+      call teardown()
+      res%ran = .false.
+      res%correctness_ok = .false.
+      if (bad_rc /= ncclSuccess) then
+        call check(bad_rc, trim(bad_where), -1, stat, errmsg)
+      else
+        call check_cuda(bad_istat, trim(bad_where), -1, stat, errmsg)
+      end if
+    end subroutine fail_stage
+
+    subroutine teardown()
+      !! Destroy whatever was created so far (idempotent).
+      integer :: i, istat
+      type(ncclResult) :: rc
+      if (comms_live) then
+        do i = 1, n
+          rc = ncclCommFinalize(comms(i))
+        end do
+        do i = 1, n
+          rc = ncclCommDestroy(comms(i))
+        end do
+        comms_live = .false.
+      end if
+      do i = 1, nstreams
+        istat = cudaSetDevice(devices(i))
+        istat = cudaStreamDestroy(streams(i))
+      end do
+      nstreams = 0
+    end subroutine teardown
+
+    subroutine realloc_bufs(i, count)
+      integer, intent(in) :: i, count
+      ! current device must already be devices(i)
+      if (allocated(bufs(i)%s)) then
+        if (size(bufs(i)%s) /= count) deallocate(bufs(i)%s, bufs(i)%r)
+      end if
+      if (.not. allocated(bufs(i)%s)) allocate(bufs(i)%s(count), bufs(i)%r(count))
+    end subroutine realloc_bufs
+
+    subroutine sync_all()
+      integer :: i, istat
+      do i = 1, n
+        istat = cudaSetDevice(devices(i))
+        if (istat == cudaSuccess) istat = cudaStreamSynchronize(streams(i))
+        call note_istat(istat, 'probe/streamSynchronize')
+      end do
+    end subroutine sync_all
+
+    subroutine ring_bandwidth(count, best_gbs, ok)
+      !! Grouped sendrecv ring; aggregate GB/s = total ring bytes / time
+      !! (for 2 ranks this is the bidirectional link throughput).
+      integer, intent(in)  :: count
+      real,    intent(out) :: best_gbs
+      logical, intent(out) :: ok
+      integer :: rep, i, istat
+      integer(8) :: t0, t1, trate
+      real(8) :: dt, gbs
+      type(ncclResult) :: rc
+      best_gbs = -1.0
+      do i = 1, n
+        istat = cudaSetDevice(devices(i))
+        call note_istat(istat, 'probe/ring setDevice')
+        call realloc_bufs(i, count)
+        bufs(i)%s = real(i, 8)
+      end do
+      do rep = 0, 5                       ! rep 0 = warmup
+        call system_clock(t0, trate)
+        rc = ncclGroupStart()
+        call note_rc(rc, 'probe/ring groupStart')
+        do i = 1, n
+          istat = cudaSetDevice(devices(i))
+          rc = ncclSend(bufs(i)%s(1:count), count, ncclFloat64, &
+                        mod(i, n), comms(i), streams(i))
+          call note_rc(rc, 'probe/ring send')
+          rc = ncclRecv(bufs(i)%r(1:count), count, ncclFloat64, &
+                        mod(i-2+n, n), comms(i), streams(i))
+          call note_rc(rc, 'probe/ring recv')
+        end do
+        rc = ncclGroupEnd()
+        call note_rc(rc, 'probe/ring groupEnd')
+        call sync_all()
+        call system_clock(t1)
+        if (failed()) then
+          ok = .false.
+          return
+        end if
+        if (rep >= 1) then
+          dt = real(t1-t0, 8)/real(trate, 8)
+          gbs = real(n, 8)*real(count, 8)*8.0_8 / dt / 1.0e9_8
+          best_gbs = max(best_gbs, real(gbs))
+        end if
+      end do
+      ok = .true.
+    end subroutine ring_bandwidth
+
+    subroutine allreduce_busbw(count, best_gbs, ok)
+      !! nccl-tests bus bandwidth: busbw = bytes * 2*(n-1)/n / time.
+      integer, intent(in)  :: count
+      real,    intent(out) :: best_gbs
+      logical, intent(out) :: ok
+      integer :: rep, i, istat
+      integer(8) :: t0, t1, trate
+      real(8) :: dt, gbs
+      type(ncclResult) :: rc
+      best_gbs = -1.0
+      do i = 1, n
+        istat = cudaSetDevice(devices(i))
+        call note_istat(istat, 'probe/busbw setDevice')
+        call realloc_bufs(i, count)
+        bufs(i)%s = 1.0_8
+      end do
+      do rep = 0, 5
+        call system_clock(t0, trate)
+        rc = ncclGroupStart()
+        call note_rc(rc, 'probe/busbw groupStart')
+        do i = 1, n
+          istat = cudaSetDevice(devices(i))
+          rc = ncclAllReduce(bufs(i)%s(1:count), bufs(i)%r(1:count), count, &
+                             ncclFloat64, ncclSum, comms(i), streams(i))
+          call note_rc(rc, 'probe/busbw allreduce')
+        end do
+        rc = ncclGroupEnd()
+        call note_rc(rc, 'probe/busbw groupEnd')
+        call sync_all()
+        call system_clock(t1)
+        if (failed()) then
+          ok = .false.
+          return
+        end if
+        if (rep >= 1) then
+          dt = real(t1-t0, 8)/real(trate, 8)
+          gbs = real(count,8)*8.0_8 * 2.0_8*real(n-1,8)/real(n,8) / dt / 1.0e9_8
+          best_gbs = max(best_gbs, real(gbs))
+        end if
+      end do
+      ok = .true.
+    end subroutine allreduce_busbw
+
+  end subroutine run_probe
+
+  subroutine run_peer_copy_check(devices, ok, stat, errmsg, verbose)
+    !! cudaMemcpyPeer validation independent of NCCL: for every ordered
+    !! pair with peer access, enable peer access, copy an 8 MiB real64
+    !! ramp from one device to the other, read it back and compare EVERY
+    !! element. `ok` is .false. only when every call succeeded and a value
+    !! is wrong; infrastructure failures report through stat/errmsg with
+    !! ok left .true. (never conflated). Pairs without peer access are
+    !! skipped (NCCL uses SHM for them; nothing to validate).
+    integer,      intent(in)            :: devices(:)
+    logical,      intent(out)           :: ok
+    integer,      intent(out), optional :: stat
+    character(*), intent(out), optional :: errmsg
+    logical,      intent(in),  optional :: verbose
+    integer, parameter :: COUNT_PC = 1048576     ! 8 MiB of real64
+    real(8), device, allocatable :: src_d(:), dst_d(:)
+    real(8), allocatable :: h(:)
+    integer :: n, i, j, k, istat, can, npairs, nbad
+    logical :: vb, enabled_here
+
+    vb = .false.
+    if (present(verbose)) vb = verbose
+    ok = .true.
+    if (present(stat))   stat = 0
+    if (present(errmsg)) errmsg = ''
+    n = size(devices)
+    if (n < 2) return
+    allocate(h(COUNT_PC))
+    npairs = 0
+    nbad   = 0
+    do i = 1, n
+      do j = 1, n
+        if (i == j) cycle
+        istat = cudaDeviceCanAccessPeer(can, devices(j), devices(i))
+        if (istat /= cudaSuccess) then
+          call check_cuda(istat, 'peercopy/cudaDeviceCanAccessPeer', -1, stat, errmsg)
+          return
+        end if
+        if (can /= 1) cycle
+        ! source ramp on device i
+        istat = cudaSetDevice(devices(i))
+        if (istat == cudaSuccess) then
+          allocate(src_d(COUNT_PC))
+          do k = 1, COUNT_PC
+            h(k) = real(k, 8) * real(i, 8)
+          end do
+          src_d = h
+        end if
+        if (istat /= cudaSuccess) then
+          call check_cuda(istat, 'peercopy/source setup', i-1, stat, errmsg)
+          return
+        end if
+        ! destination on device j, peer access j -> i
+        istat = cudaSetDevice(devices(j))
+        if (istat == cudaSuccess) then
+          allocate(dst_d(COUNT_PC))
+          dst_d = 0.0_8
+          istat = cudaDeviceEnablePeerAccess(devices(i), 0)
+          enabled_here = (istat == cudaSuccess)
+          if (istat == cudaErrorPeerAccessAlreadyEnabled) istat = cudaSuccess
+        end if
+        if (istat /= cudaSuccess) then
+          call check_cuda(istat, 'peercopy/cudaDeviceEnablePeerAccess', j-1, stat, errmsg)
+          return
+        end if
+        istat = cudaMemcpyPeer(dst_d, devices(j), src_d, devices(i), COUNT_PC)
+        if (istat == cudaSuccess) istat = cudaDeviceSynchronize()
+        if (istat /= cudaSuccess) then
+          call check_cuda(istat, 'peercopy/cudaMemcpyPeer', j-1, stat, errmsg)
+          return
+        end if
+        h = dst_d
+        do k = 1, COUNT_PC
+          if (h(k) /= real(k, 8) * real(i, 8)) then
+            ok = .false.
+            nbad = nbad + 1
+            if (vb) print '(a,i0,a,i0,a,i0,a,es22.15,a,es22.15)', &
+              '   CORRUPTION: cudaMemcpyPeer dev ', devices(i), ' -> dev ', devices(j), &
+              ' element ', k, ' = ', h(k), ' expected ', real(k, 8) * real(i, 8)
+            exit
+          end if
+        end do
+        npairs = npairs + 1
+        if (enabled_here) istat = cudaDeviceDisablePeerAccess(devices(i))
+        deallocate(dst_d)
+        istat = cudaSetDevice(devices(i))
+        deallocate(src_d)
+      end do
+    end do
+    if (vb) print '(a,i0,a,i0,a,l1)', '   peer copy (cudaMemcpyPeer 8 MiB ramp, every element, ', &
+      npairs, ' ordered pairs, ', nbad, ' bad): ', ok
+  end subroutine run_peer_copy_check
+
+end module edc_probe

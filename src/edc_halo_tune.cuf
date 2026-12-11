@@ -1,0 +1,211 @@
+module edc_halo_tune
+  !! Per-machine tuning cache for the halo layer (design notes §3.2):
+  !! a plain namelist file, so plain Fortran reads and writes it with zero
+  !! dependencies. Keyed by a host signature (GPU model + compute
+  !! capability + tier + NCCL version) with one &tune_entry per
+  !! (nranks, gdims, halo) job shape; the LAST matching entry wins, so
+  !! appends override. cuDecomp measures and forgets every run
+  !! (src/autotune.cc) — this file is the persistence it lacks.
+  !!
+  !! Path resolution: explicit cache_file arg > EDC_TUNE_CACHE env
+  !! > ~/.cache/edc/tune_<hostsig>.nml. Cache I/O failures are
+  !! reported through stat and are NEVER fatal to decomp creation.
+  use cudafor
+  use nccl, only: ncclResult, ncclSuccess, ncclGetVersion
+  use edc_kinds, only: tier_name
+  use edc_env,   only: env_value, env_is_set, shell_squote
+  use edc_version_info, only: EDC_VERSION_STRING, EDC_VERSION_MAJOR, EDC_VERSION_MINOR
+  implicit none
+  private
+
+  public :: tune_host_sig, tune_cache_path, tune_lookup, tune_append
+  public :: TUNE_SCHEMA, TUNE_LIBRARY
+
+  integer,      parameter :: TUNE_SCHEMA  = 1
+  !> Informational header field (NOT a cache key: validity is schema +
+  !> host signature); derived from the single version source.
+  character(*), parameter :: TUNE_LIBRARY = 'easy-distributed-cuf '//EDC_VERSION_STRING
+
+contains
+
+  function tune_host_sig(device, tier) result(sig)
+    !! Signature that invalidates the cache on hardware/library change:
+    !! <gpu-name>-sm<cc>-<TIER>-nccl<ver>-edc<MAJOR>.<MINOR>.
+    integer, intent(in) :: device, tier
+    character(:), allocatable :: sig
+    type(cudaDeviceProp) :: prop
+    type(ncclResult) :: rc
+    integer :: istat, ver, i
+    character(64) :: nm
+    character(56) :: tail
+    istat = cudaGetDeviceProperties(prop, device)
+    if (istat == cudaSuccess) then
+      nm = prop%name
+    else
+      nm = 'unknown-gpu'
+      prop%major = 0
+      prop%minor = 0
+    end if
+    do i = 1, len_trim(nm)          ! filesystem-safe
+      if (nm(i:i) == ' ' .or. nm(i:i) == '/') nm(i:i) = '-'
+    end do
+    ver = 0
+    rc = ncclGetVersion(ver)
+    ! Tune-cache hygiene (since 1.0): the library MAJOR.MINOR is part of
+    ! the signature — every minor re-tunes; older files are orphaned by
+    ! their filename, never mis-read.
+    write(tail, '(a,i0,i0,a,a,a,i0,a,i0,a,i0)') '-sm', prop%major, prop%minor, '-', &
+          trim(tier_name(tier)), '-nccl', ver, '-edc', EDC_VERSION_MAJOR, '.', EDC_VERSION_MINOR
+    sig = trim(nm)//trim(tail)
+  end function tune_host_sig
+
+  subroutine tune_cache_path(sig, cache_file, path)
+    !! Resolve the cache file location (see module header).
+    character(*), intent(in)               :: sig
+    character(*), intent(in),  optional    :: cache_file
+    character(:), allocatable, intent(out) :: path
+    if (present(cache_file)) then
+      if (len_trim(cache_file) > 0) then
+        path = trim(cache_file)
+        return
+      end if
+    end if
+    if (env_is_set('EDC_TUNE_CACHE')) then
+      path = env_value('EDC_TUNE_CACHE')
+      if (len_trim(path) > 0) return
+    end if
+    path = env_value('HOME')//'/.cache/edc/tune_'//trim(sig)//'.nml'
+  end subroutine tune_cache_path
+
+  subroutine tune_lookup(path, sig, nranks_in, gd_in, hl_in, pd_out, &
+                         t_ms_out, found)
+    !! Scan the cache for the (nranks, gdims, halo) key under a matching
+    !! header. Missing/invalid file or header => not found (never fatal).
+    character(*), intent(in)  :: path, sig
+    integer,      intent(in)  :: nranks_in, gd_in(3), hl_in(3)
+    integer,      intent(out) :: pd_out(3)
+    real,         intent(out) :: t_ms_out
+    logical,      intent(out) :: found
+    integer :: u, ios
+    integer :: schema, nranks, gd(3), hl(3), pdims(3)
+    character(160) :: library, host_sig, created
+    character(8)   :: dtype
+    real :: t_halo_ms
+    namelist /tune_header/ schema, library, host_sig, created
+    namelist /tune_entry/ nranks, gd, hl, pdims, dtype, t_halo_ms
+
+    found    = .false.
+    pd_out   = 0
+    t_ms_out = -1.0
+    open(newunit=u, file=path, status='old', action='read', iostat=ios)
+    if (ios /= 0) return
+    schema = -1
+    host_sig = ''
+    read(u, nml=tune_header, iostat=ios)
+    if (ios /= 0 .or. schema /= TUNE_SCHEMA .or. &
+        trim(host_sig) /= trim(sig)) then
+      close(u)
+      return
+    end if
+    do
+      nranks = -1
+      gd = 0
+      hl = -1
+      pdims = 0
+      dtype = ''
+      t_halo_ms = -1.0
+      read(u, nml=tune_entry, iostat=ios)
+      if (ios /= 0) exit
+      if (nranks == nranks_in .and. all(gd == gd_in) .and. &
+          all(hl == hl_in)) then
+        pd_out   = pdims          ! last match wins
+        t_ms_out = t_halo_ms
+        found    = .true.
+      end if
+    end do
+    close(u)
+  end subroutine tune_lookup
+
+  subroutine tune_append(path, sig, nranks_in, gd_in, hl_in, pd_in, &
+                         t_ms_in, stat)
+    !! Append an entry, writing a fresh header first when the file is
+    !! missing or belongs to another host/schema. stat /= 0 on I/O
+    !! failure — callers warn and continue, never abort.
+    character(*), intent(in)  :: path, sig
+    integer,      intent(in)  :: nranks_in, gd_in(3), hl_in(3), pd_in(3)
+    real,         intent(in)  :: t_ms_in
+    integer,      intent(out) :: stat
+    integer :: u, ios, vals(8), slash
+    logical :: valid
+    integer :: schema, nranks, gd(3), hl(3), pdims(3)
+    character(160) :: library, host_sig, created
+    character(8)   :: dtype
+    real :: t_halo_ms
+    namelist /tune_header/ schema, library, host_sig, created
+    namelist /tune_entry/ nranks, gd, hl, pdims, dtype, t_halo_ms
+
+    stat = 0
+    valid = .false.
+    open(newunit=u, file=path, status='old', action='read', iostat=ios)
+    if (ios == 0) then
+      schema = -1
+      host_sig = ''
+      read(u, nml=tune_header, iostat=ios)
+      valid = (ios == 0 .and. schema == TUNE_SCHEMA .and. &
+               trim(host_sig) == trim(sig))
+      close(u)
+    end if
+
+    if (.not. valid) then
+      slash = index(path, '/', back=.true.)
+      if (slash > 1) then
+        ! single-quote + escape: double-quoting still lets the shell
+        ! expand $var/backticks from user-controlled paths (breakage
+        ! and command injection)
+        call execute_command_line('mkdir -p '//shell_squote(path(1:slash-1)), &
+                                  exitstat=ios)
+      end if
+      ! delim='quote' is REQUIRED: the default namelist output writes
+      ! character values unquoted, which cannot be read back (discovered
+      ! empirically — unquoted strings with spaces fail the header read,
+      ! silently turning every lookup into a miss).
+      open(newunit=u, file=path, status='replace', action='write', &
+           delim='quote', iostat=ios)
+      if (ios /= 0) then
+        stat = ios
+        return
+      end if
+      schema   = TUNE_SCHEMA
+      library  = TUNE_LIBRARY
+      host_sig = sig
+      call date_and_time(values=vals)
+      write(created, '(i4.4,a,i2.2,a,i2.2,a,i2.2,a,i2.2,a,i2.2)') &
+            vals(1), '-', vals(2), '-', vals(3), 'T', &
+            vals(5), ':', vals(6), ':', vals(7)
+      write(u, nml=tune_header, iostat=ios)
+      if (ios /= 0) then
+        close(u)
+        stat = ios
+        return
+      end if
+    else
+      open(newunit=u, file=path, status='old', position='append', &
+           action='write', delim='quote', iostat=ios)
+      if (ios /= 0) then
+        stat = ios
+        return
+      end if
+    end if
+
+    nranks    = nranks_in
+    gd        = gd_in
+    hl        = hl_in
+    pdims     = pd_in
+    dtype     = 'r8'
+    t_halo_ms = t_ms_in
+    write(u, nml=tune_entry, iostat=ios)
+    if (ios /= 0) stat = ios
+    close(u)
+  end subroutine tune_append
+
+end module edc_halo_tune

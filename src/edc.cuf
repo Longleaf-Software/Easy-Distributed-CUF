@@ -1,0 +1,63 @@
+module edc
+  !! Umbrella module. `use edc` reaches BOTH the idiomatic wrapper
+  !! surface (communicator, collective generics, tiers, config, halo
+  !! decomposition, version) AND the raw NVIDIA `nccl` binding names
+  !! (ncclAllReduce, ncclResult, ...), so applications can mix wrapper
+  !! calls with raw NCCL where needed (a re-export, not a thin binding).
+  !!
+  !! The wrapper half is an EXPLICIT list — this file is the
+  !! frozen public surface of the umbrella (pinned by t19b). Internal
+  !! helpers of the sub-modules (check, check_cuda, group_depth,
+  !! group_note_*, itoa, ...) are deliberately NOT reachable through
+  !! `use edc`; a program may still `use edc_kinds` etc. directly, but
+  !! only edc, edc_mpi and edc_pencil are supported `use` targets under
+  !! the 1.0 stability statement. The raw `nccl` half is the SDK's own
+  !! module: it floats with the SDK version (26.3 vs 26.5 differ) and is
+  !! outside edc's semver commitment.
+  !!
+  !! Collision note for applications: the wrapper names are short verbs
+  !! (send, recv, sync, reduce, broadcast, config, discover, ...) and the
+  !! raw half imports every nccl* name plus, transitively, iso_c_binding
+  !! names. Production code should prefer `use edc, only: ...`; renaming
+  !! on use (`use edc, only: edc_send => send`) is the supported way to
+  !! get prefixed names.
+  use nccl                                     ! raw binding, re-exported wholesale (SDK surface)
+  use edc_version_info, only: edc_version, EDC_VERSION_MAJOR, EDC_VERSION_MINOR, &
+                         EDC_VERSION_PATCH, EDC_VERSION_PRERELEASE, &
+                         EDC_VERSION_STRING, EDC_BUILD_GIT_DESCRIBE, &
+                         EDC_BUILD_TYPE, EDC_BUILD_GPU_ARCHS, &
+                         EDC_BUILD_COMPILER, EDC_BUILD_DEBUG, &
+                         EDC_NCCL_FLOOR, EDC_NCCL_VALIDATED, &
+                         EDC_NVFORTRAN_FLOOR, EDC_NVFORTRAN_VALIDATED
+  use edc_kinds, only: op_sum, op_prod, op_max, op_min, op_avg, &
+                       TIER_UNKNOWN, TIER_NVLINK, TIER_PCIE_SWITCH, &
+                       TIER_PCIE_HOSTBRIDGE, TIER_MULTINODE, tier_name, &
+                       EDC_ECOUNT, EDC_ECORRUPT, EDC_EHOSTMPI, &
+                       EDC_TRANSPORT_NCCL, EDC_TRANSPORT_HOSTMPI
+  use edc_comm, only: communicator
+  use edc_collectives, only: allreduce, allreduce_inplace, broadcast, &
+                             reduce, allgather, reduce_scatter, send, recv, &
+                             begin_group, end_group, sync
+  use edc_config, only: config
+  use edc_discovery, only: gpu_topology, discover, classify_tier, &
+                           describe_topology
+  use edc_halo, only: cartesian_decomp, decomp_create, decomp_destroy, &
+                      update_halos, update_halos_begin, update_halos_end, &
+                      update_halos_reduce, decomp_prealloc, decomp_neighbor, &
+                      exchange_buffers, decomp_set_integrity, decomp_stats, &
+                      decomp_reset_stats, decomp_workspace, halo_inject_corruption, &
+                      decomp_integrity_check, &
+                      HALO_INTEGRITY_OFF, HALO_INTEGRITY_EVERY, &
+                      HALO_VERDICT_HOST, HALO_VERDICT_DEVICE, &
+                      HALO_TRAILER_WORDS, HALO_MAX_PAIRS, &
+                      HALO_TUNE_NONE, HALO_TUNE_PROBE, HALO_TUNE_CACHED, &
+                      HALO_MAX_CHUNKS, &
+                      HALO_KIND_R8, HALO_KIND_R4, HALO_KIND_C8, HALO_KIND_C4, &
+                      HALO_KIND_I4, HALO_KIND_I8, &
+                      EDC_HALO_EINVAL, EDC_HALO_EGRID, EDC_HALO_EWIDTH, &
+                      EDC_HALO_EGROUP, EDC_HALO_EDEAD, EDC_HALO_ESHAPE, &
+                      EDC_HALO_EALLOC, EDC_HALO_EFACE, EDC_HALO_ECUTS, &
+                      EDC_HALO_EDIGEST, EDC_HALO_EBUF, EDC_HALO_EPEER
+  implicit none
+  public
+end module edc

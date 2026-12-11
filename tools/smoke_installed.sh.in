@@ -1,0 +1,36 @@
+#!/usr/bin/env bash
+# smoke_installed.sh — verify an INSTALLED easy-distributed-cuf prefix from
+# the outside: configure+build the quickstart programs against
+# this prefix with find_package(edc), run what the host can run.
+#   <prefix>/share/edc/smoke_installed.sh [<work dir>]
+# Prefix, compiler and launcher are baked in at configure time. Exit 0 =
+# every arm that ran passed; 77 = nothing could run (build-only host);
+# 1 = a failure.
+set -euo pipefail
+EDC_PREFIX=$(cd "$(dirname "$0")/../.." && pwd)   # self-locating: <prefix>/share/edc/smoke_installed.sh
+FC="@CMAKE_Fortran_COMPILER@"
+EDC_MPIRUN="@EDC_MPIRUN@"
+work=${1:-$(mktemp -d)}
+mkdir -p "$work"
+src="$EDC_PREFIX/share/edc/quickstart"
+ngpu=$(nvidia-smi -L 2>/dev/null | grep -c '^GPU ' || true)
+echo "== smoke_installed: prefix $EDC_PREFIX, $ngpu GPU(s), mpirun=${EDC_MPIRUN:-none}"
+cmake -S "$src" -B "$work/qs" -DCMAKE_Fortran_COMPILER="$FC" -DCMAKE_PREFIX_PATH="$EDC_PREFIX" > "$work/qs.cfg.log" 2>&1 || { echo "configure FAILED (see $work/qs.cfg.log)"; tail -5 "$work/qs.cfg.log"; exit 1; }
+cmake --build "$work/qs" -j 8 > "$work/qs.build.log" 2>&1 || { echo "build FAILED (see $work/qs.build.log)"; grep -E "NVFORTRAN-|Error" "$work/qs.build.log" | head -5; exit 1; }
+ran=0; fail=0
+run_arm() {  # name, min_gpus, launcher(yes/no), cmd...
+  local name=$1 need=$2 mpi=$3; shift 3
+  if [ "$ngpu" -lt "$need" ]; then echo "  $name: SKIP (needs $need GPU(s), have $ngpu)"; return; fi
+  if [ "$mpi" = yes ] && [ -z "$EDC_MPIRUN" ]; then echo "  $name: SKIP (no mpirun)"; return; fi
+  ran=1
+  if "$@" > "$work/$name.log" 2>&1; then echo "  $name: PASS"; else
+    rc=$?; if [ $rc -eq 77 ]; then echo "  $name: SKIP (exit 77)"; else echo "  $name: FAIL (rc=$rc, see $work/$name.log)"; tail -5 "$work/$name.log"; fail=1; fi; fi
+}
+run_arm quickstart_single 2 no "$work/qs/quickstart_single"
+if [ -x "$work/qs/quickstart_mpi" ]; then
+  run_arm quickstart_mpi 2 yes "$EDC_MPIRUN" -np 2 "$work/qs/quickstart_mpi"
+  run_arm quickstart_halo 2 yes "$EDC_MPIRUN" -np 2 "$work/qs/quickstart_halo"
+fi
+[ $fail -eq 0 ] || { echo "smoke_installed: FAIL"; exit 1; }
+[ $ran -eq 1 ] || { echo "smoke_installed: built everything, nothing runnable here (SKIP)"; exit 77; }
+echo "smoke_installed: PASS"

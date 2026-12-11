@@ -1,0 +1,79 @@
+module edc_bands
+  !! The ONE source of the per-tier bandwidth expectations quoted by
+  !! tools/doctor.cuf, the tier tests and the README tier table.
+  !! Internal module (not part of the `use edc` surface).
+  !!
+  !! Unit of every "measured" band: the edc probe's own metric — GB/s (1e9)
+  !! PER GPU PER DIRECTION at 64 MiB real64:
+  !!   ring  = sendrecv-ring aggregate / clique size (n=2: half the
+  !!           bidirectional pair aggregate)
+  !!   busbw = allreduce bus bandwidth (nccl-tests formula), already per GPU
+  !! Reference rows are host-timed, best-of-5, from the doctor on the two
+  !! reference hosts; lo/hi span the SM-clock states observed.
+  !! A value < 0 means "no defensible number" — callers print the
+  !! spec text only. Link spec = per direction, generation named.
+  !!
+  !! (Text lives in a function rather than a `character(*), parameter`
+  !! array with a typed constructor: nvfortran 26.5 mis-compiles
+  !! `select case (trim(<deferred-length>))` in any scoping unit that
+  !! declares such an array.)
+  use edc_kinds, only: TIER_NVLINK, TIER_PCIE_SWITCH, TIER_PCIE_HOSTBRIDGE, TIER_MULTINODE
+  implicit none
+  private
+  public :: EDC_BAND_TIERS, EDC_BAND_SPEC_PER_DIR_GBS, EDC_BAND_RING64_PERGPU_LO, &
+            EDC_BAND_RING64_PERGPU_HI, EDC_BAND_BUSBW_LO, EDC_BAND_BUSBW_HI, &
+            edc_band_index, edc_band_spec_text, edc_band_ref_host
+
+  integer, parameter :: EDC_BAND_TIERS(4) = [TIER_NVLINK, TIER_PCIE_SWITCH, &
+                                             TIER_PCIE_HOSTBRIDGE, TIER_MULTINODE]
+  real, parameter :: EDC_BAND_SPEC_PER_DIR_GBS(4)  = [300.0, -1.0, -1.0, -1.0]
+  real, parameter :: EDC_BAND_RING64_PERGPU_LO(4)  = [ 95.0, -1.0, 10.0, -1.0]
+  real, parameter :: EDC_BAND_RING64_PERGPU_HI(4)  = [165.0, -1.0, 25.0, -1.0]
+  real, parameter :: EDC_BAND_BUSBW_LO(4)          = [105.0, -1.0,  9.0, -1.0]
+  real, parameter :: EDC_BAND_BUSBW_HI(4)          = [170.0, -1.0, 20.0, -1.0]
+
+contains
+
+  pure integer function edc_band_index(tier)
+    !! Index into the band arrays for `tier`; 0 when the tier has no row.
+    integer, intent(in) :: tier
+    integer :: i
+    edc_band_index = 0
+    do i = 1, 4
+      if (EDC_BAND_TIERS(i) == tier) edc_band_index = i
+    end do
+  end function edc_band_index
+
+  function edc_band_spec_text(tier) result(t)
+    !! Link-spec sentence for `tier` (per direction, generation named).
+    integer, intent(in) :: tier
+    character(:), allocatable :: t
+    select case (tier)
+    case (TIER_NVLINK)
+      t = 'NVLink-3 A100 NV12: 300 GB/s/dir (H100 NVLink-4: 450 GB/s/dir, unmeasured)'
+    case (TIER_PCIE_SWITCH)
+      t = 'PCIe switch: gen4 x16 ~25 / gen5 x16 ~50 GB/s/dir usable (unmeasured)'
+    case (TIER_PCIE_HOSTBRIDGE)
+      t = 'PCIe host bridge: gen4 x16 ~25 GB/s/dir usable; x8 links relay ~half'
+    case (TIER_MULTINODE)
+      t = 'multi-node: fabric-dependent (unmeasured)'
+    case default
+      t = 'unknown tier'
+    end select
+  end function edc_band_spec_text
+
+  function edc_band_ref_host(tier) result(t)
+    !! Reference-host label of the measured band for `tier`.
+    integer, intent(in) :: tier
+    character(:), allocatable :: t
+    select case (tier)
+    case (TIER_NVLINK)
+      t = 'Ampere-generation data-centre pair, NVLink bridge (NV12); SM 765-1005 MHz cold .. 1410 MHz locked'
+    case (TIER_PCIE_HOSTBRIDGE)
+      t = 'Blackwell-generation workstation pair, host bridge, x8/x8 (hi = spec-derived x16)'
+    case default
+      t = '(no reference host)'
+    end select
+  end function edc_band_ref_host
+
+end module edc_bands

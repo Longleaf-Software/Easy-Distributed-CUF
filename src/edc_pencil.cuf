@@ -1,0 +1,1137 @@
+module edc_pencil
+  !! The optional cuDecomp backend — pencil decomposition,
+  !! X/Y/Z transposes, and pencil halo updates, wrapped in edc
+  !! idiom (derived type owns the machinery; stat/errmsg error surface).
+  !! Compiled ONLY under EDC_WITH_CUDECOMP; complements the native
+  !! 3D-block halo layer, never replaces it.
+  !!
+  !! MPI-mode only: cuDecomp's bootstrap is MPI. The communicator
+  !! is the caller's mpi_f08 comm, forwarded as comm%MPI_VAL — cudecomp
+  !! .mod's F08 shim type does not generic-match the real mpi_f08 type
+  !! (verified empirically).
+  !!
+  !! COLLECTIVE CONTRACT: pencil_create and pencil_destroy are
+  !! collective over the passed comm. create runs an MPI_MAX failure
+  !! agreement after rank-local validation (BEFORE cudecompInit) and
+  !! after every failable step between cuDecomp's internal collectives,
+  !! so every rank either proceeds or returns the same stat together —
+  !! a rank-local early return would strand peers inside cuDecomp's
+  !! collective bootstrap (the create_from_mpi deadlock class).
+  use, intrinsic :: iso_fortran_env, only: real32, real64, int64
+  use, intrinsic :: iso_c_binding, only: c_int
+  use cudafor
+  use mpi_f08
+  use cudecomp
+  use edc_kinds, only: group_depth, TIER_UNKNOWN, TIER_NVLINK
+  use edc_env, only: env_is_set, set_env
+  use edc_discovery, only: gpu_topology, discover, classify_tier
+  use edc_host
+  implicit none
+  private
+
+  public :: pencil_decomp, pencil_create, pencil_destroy
+  public :: pencil_alloc, pencil_dealloc
+  public :: transpose_x_to_y, transpose_y_to_z, transpose_z_to_y, &
+            transpose_y_to_x, update_pencil_halos
+  public :: EDC_PEN_EINVAL, EDC_PEN_EBOOT, EDC_PEN_EDESC, EDC_PEN_EWORK, &
+            EDC_PEN_EGROUP, EDC_PEN_EDEAD, EDC_PEN_EOP
+
+  !> Pencil-layer stat codes. Same channel as raw CUDA (1..~10000), NCCL
+  !> (0-7) and the halo block (20001+), so this block lives at 21001+
+  !> (clear of every live enum range).
+  integer, parameter :: EDC_PEN_EINVAL = 21001 !! bad argument value (or an argument divergent across ranks)
+  integer, parameter :: EDC_PEN_EBOOT  = 21002 !! cudecompInit/Finalize failure
+  integer, parameter :: EDC_PEN_EDESC  = 21003 !! grid-descriptor create failure
+  integer, parameter :: EDC_PEN_EWORK  = 21004 !! workspace sizing/allocation failure
+  integer, parameter :: EDC_PEN_EGROUP = 21005 !! called inside an open wrapper NCCL group
+  integer, parameter :: EDC_PEN_EDEAD  = 21006 !! operation on a dead pencil_decomp
+  ! 21007 is RESERVED (pre-1.0 EDC_PEN_EPEER, never returned; removed in
+  ! 1.0 — a peer failure surfaces as the agreed code itself, with the
+  ! peer_msg() text). Never reuse the number.
+  integer, parameter :: EDC_PEN_EOP    = 21008 !! transpose/halo operation failure
+
+  type :: pencil_decomp
+    !! One rank's view of a cuDecomp pencil decomposition. Geometry
+    !! components are read-only outputs of pencil_create; machinery is
+    !! private. Destroy is COLLECTIVE (cuDecomp finalize frees internal
+    !! communicators) — every rank of the create must call it.
+    integer :: gdims(3) = 0          !! global grid cells
+    integer :: pdims(2) = 0          !! cuDecomp 2D process grid (rows, cols)
+    integer :: halo(3)  = 0          !! halo depth per GLOBAL axis (symmetric)
+    logical :: periodic(3) = .false. !! halo periodicity per GLOBAL axis
+    integer :: nranks  = 0           !! size of the creating comm
+    integer :: my_rank = -1          !! this rank in the creating comm
+    logical :: nccl_backends = .false. !! NCCL transpose+halo backends forced
+    logical :: nvshmem_backends = .false. !! NVSHMEM family requested — destroy
+                                          !! is then symmetric-heap collective
+    logical :: autotuned = .false.   !! pdims and/or backends chosen by cuDecomp
+    !! Pencil geometry mirrors: index (i, axis) — axis 1/2/3 = the
+    !! X/Y/Z pencil of THIS grid descriptor; i = local dimension in the
+    !! pencil's memory order porder(:,axis). Halo-inflated when the
+    !! decomp was halo-created (extents live in the allocation).
+    integer :: pshape(3,3) = 0       !! local pencil shape incl. halos
+    integer :: plo(3,3) = 0, phi(3,3) = -1 !! owned global range (1-based)
+    integer :: porder(3,3) = 0       !! memory order (natural [1,2,3] by default)
+    integer(int64) :: pcount(3) = 0  !! elements per pencil incl. halos
+    integer(int64) :: ws_bytes = 0   !! shared workspace size (bytes)
+    integer :: transpose_backend = 0 !! cuDecomp enum, post-create readback
+    integer :: halo_backend = 0      !! cuDecomp enum, post-create readback
+    type(cudecompHandle),   private :: handle_
+    type(cudecompGridDesc), private :: gd_
+    real(real64), device, pointer, private :: work_(:) => null()
+    type(MPI_Comm),         private :: comm_
+    logical,                private :: live_ = .false.
+  end type pencil_decomp
+
+  interface pencil_alloc
+    !! Allocate a device buffer through cuDecomp's allocator
+    !! — REQUIRED for data fed to NVSHMEM-backend ops (they need
+    !! symmetric-heap addresses; ordinary device arrays are rejected or
+    !! undefined there), valid for every backend. Counts are dtype
+    !! ELEMENTS (cudecompMalloc multiplies by the element size
+    !! internally — passing bytes over-allocates). Under the NVSHMEM
+    !! family alloc/dealloc are symmetric-heap COLLECTIVES: every rank
+    !! of the creating comm calls them together, like create/destroy.
+    module procedure pa_r8, pa_r4, pa_c8, pa_c4
+  end interface pencil_alloc
+  interface pencil_dealloc
+    !! Release a pencil_alloc buffer (before pencil_destroy; collective
+    !! under the NVSHMEM family, see pencil_alloc).
+    module procedure pf_r8, pf_r4, pf_c8, pf_c4
+  end interface pencil_dealloc
+
+  interface transpose_x_to_y
+    !! Global transpose of a pencil field, X-pencil -> Y-pencil layout.
+    module procedure tp_xy_r8, tp_xy_r4, tp_xy_c8, tp_xy_c4
+    !! rank-3 convenience specifics (shape-validated; both
+    !! buffers of one call must share a rank)
+    module procedure tp3_xy_r8, tp3_xy_r4, tp3_xy_c8, tp3_xy_c4
+  end interface transpose_x_to_y
+  interface transpose_y_to_z
+    module procedure tp_yz_r8, tp_yz_r4, tp_yz_c8, tp_yz_c4
+    !! rank-3 convenience specifics (shape-validated; both
+    !! buffers of one call must share a rank)
+    module procedure tp3_yz_r8, tp3_yz_r4, tp3_yz_c8, tp3_yz_c4
+  end interface transpose_y_to_z
+  interface transpose_z_to_y
+    module procedure tp_zy_r8, tp_zy_r4, tp_zy_c8, tp_zy_c4
+    !! rank-3 convenience specifics (shape-validated; both
+    !! buffers of one call must share a rank)
+    module procedure tp3_zy_r8, tp3_zy_r4, tp3_zy_c8, tp3_zy_c4
+  end interface transpose_z_to_y
+  interface transpose_y_to_x
+    module procedure tp_yx_r8, tp_yx_r4, tp_yx_c8, tp_yx_c4
+    !! rank-3 convenience specifics (shape-validated; both
+    !! buffers of one call must share a rank)
+    module procedure tp3_yx_r8, tp3_yx_r4, tp3_yx_c8, tp3_yx_c4
+  end interface transpose_y_to_x
+  interface update_pencil_halos
+    !! Refresh one global axis' halos of a pencil-oriented buffer.
+    module procedure ph_r8, ph_r4, ph_c8, ph_c4
+    !! rank-3 convenience specifics (shape-validated; both
+    !! buffers of one call must share a rank)
+    module procedure ph3_r8, ph3_r4, ph3_c8, ph3_c4
+  end interface update_pencil_halos
+
+contains
+
+  subroutine pen_fail(code, where, msg, stat, errmsg)
+    !! check() policy: report through stat/errmsg when present, else
+    !! print and error stop.
+    integer,      intent(in)            :: code
+    character(*), intent(in)            :: where, msg
+    integer,      intent(out), optional :: stat
+    character(*), intent(out), optional :: errmsg
+    if (present(stat)) then
+      stat = code
+      if (present(errmsg)) errmsg = trim(where)//': '//trim(msg)
+    else
+      print *, 'edc FATAL: ', trim(where), ': ', trim(msg)
+      error stop
+    end if
+  end subroutine pen_fail
+
+  subroutine pen_ok(stat, errmsg)
+    integer,      intent(out), optional :: stat
+    character(*), intent(out), optional :: errmsg
+    if (present(stat))   stat = 0
+    if (present(errmsg)) errmsg = ''
+  end subroutine pen_ok
+
+  subroutine agree(comm, code)
+    !! Failure agreement: MPI_MAX-combine a local fail code so all
+    !! ranks of `comm` see the worst outcome (create_from_mpi pattern).
+    type(MPI_Comm), intent(in)    :: comm
+    integer,        intent(inout) :: code
+    call MPI_Allreduce(MPI_IN_PLACE, code, 1, MPI_INTEGER, MPI_MAX, comm)
+  end subroutine agree
+
+  subroutine agree_args(comm, code, msg, gdims, pdims, halo, periodic, &
+                        autotune, ncclb, nvshmemb)
+    !! The FIRST agreement of pencil_create
+    !! carries the caller's arguments — 29 ints [fail, +v, -v (x14)] under
+    !! MPI_MAX for gdims(3), pdims(2), halo(3), periodic(3), autotune,
+    !! nccl_backends, nvshmem_backends (logicals 0/1) — so divergent
+    !! arguments are an AGREED EDC_PEN_EINVAL on every rank instead of a
+    !! strand inside cudecompInit/autotune. Verdict rule (identical on
+    !! every rank): an agreed rank-local failure wins; otherwise the first
+    !! divergent argument in the listed order. One collective, as before.
+    type(MPI_Comm), intent(in)    :: comm
+    integer,        intent(inout) :: code
+    character(*),   intent(inout) :: msg
+    integer,        intent(in)    :: gdims(3), pdims(2), halo(3)
+    logical,        intent(in)    :: periodic(3), autotune, ncclb, nvshmemb
+    integer :: v(14), buf(29), k
+    character(16), parameter :: names(14) = [character(16) :: &
+      'gdims(1)', 'gdims(2)', 'gdims(3)', 'pdims(1)', 'pdims(2)', &
+      'halo(1)', 'halo(2)', 'halo(3)', 'periodic(1)', 'periodic(2)', &
+      'periodic(3)', 'autotune', 'nccl_backends', 'nvshmem_backends']
+    v(1:3) = gdims; v(4:5) = pdims; v(6:8) = halo
+    v(9:11) = merge(1, 0, periodic)
+    v(12) = merge(1, 0, autotune); v(13) = merge(1, 0, ncclb); v(14) = merge(1, 0, nvshmemb)
+    buf(1) = code
+    do k = 1, 14
+      buf(2*k)   =  v(k)
+      buf(2*k+1) = -v(k)
+    end do
+    call MPI_Allreduce(MPI_IN_PLACE, buf, 29, MPI_INTEGER, MPI_MAX, comm)
+    if (buf(1) /= 0) then
+      code = buf(1)
+      return
+    end if
+    do k = 1, 14
+      if (buf(2*k) /= -buf(2*k+1)) then
+        code = EDC_PEN_EINVAL
+        if (k >= 9) then
+          write(msg, '(a,a)') trim(names(k)), &
+            ' diverges across ranks (.true. on some ranks, .false. on others)'
+        else
+          write(msg, '(a,a,i0,a,i0,a)') trim(names(k)), &
+            ' diverges across ranks (min ', -buf(2*k+1), ', max ', buf(2*k), ')'
+        end if
+        return
+      end if
+    end do
+  end subroutine agree_args
+
+  function pen_code_name(code) result(name)
+    !! Symbolic name of a pencil-layer stat code ('' for raw codes).
+    integer, intent(in) :: code
+    character(:), allocatable :: name
+    select case (code)
+    case (EDC_PEN_EINVAL); name = 'EDC_PEN_EINVAL'
+    case (EDC_PEN_EBOOT);  name = 'EDC_PEN_EBOOT'
+    case (EDC_PEN_EDESC);  name = 'EDC_PEN_EDESC'
+    case (EDC_PEN_EWORK);  name = 'EDC_PEN_EWORK'
+    case (EDC_PEN_EGROUP); name = 'EDC_PEN_EGROUP'
+    case (EDC_PEN_EDEAD);  name = 'EDC_PEN_EDEAD'
+    case (EDC_PEN_EOP);    name = 'EDC_PEN_EOP'
+    case default;          name = ''
+    end select
+  end function pen_code_name
+
+  subroutine peer_msg(code, local_msg)
+    !! After an agreed failure, ranks whose local step succeeded report
+    !! the agreed code with the uniform peer-failure text (the rule:
+    !! `<step> failed on another rank (<SYMBOL> = n)`; a raw CUDA code
+    !! riding the agreement — the pin failure — carries no symbol).
+    integer,      intent(in)    :: code
+    character(*), intent(inout) :: local_msg
+    if (len_trim(local_msg) /= 0) return
+    if (len(pen_code_name(code)) > 0) then
+      write(local_msg, '(a,a,a,i0,a)') 'create failed on another rank (', &
+        pen_code_name(code), ' = ', code, ')'
+    else
+      write(local_msg, '(a,i0,a)') 'create failed on another rank (raw code ', code, ')'
+    end if
+  end subroutine peer_msg
+
+  logical function pen_group_guard(where, stat, errmsg)
+    !! The open-group refusal, shared by every op (via pen_guard)
+    !! and by pencil_destroy: NCCL group state is
+    !! process-wide and depth-counted, so cuDecomp NCCL work inside our
+    !! begin_group/end_group folds into the caller's group — deferred
+    !! enqueue, unpack-before-receive, and (create/destroy) comm
+    !! init/destroy mixed with pending grouped ops. Debug tree
+    !! error-stops, matching the halo engine's guard pattern.
+    character(*), intent(in)            :: where
+    integer,      intent(out), optional :: stat
+    character(*), intent(out), optional :: errmsg
+    pen_group_guard = .false.
+    if (group_depth > 0) then
+#ifdef EDC_DEBUG
+      print *, 'edc FATAL: ', where, &
+        ': called inside an open wrapper NCCL group (open-group hazard)'
+      error stop
+#else
+      call pen_fail(EDC_PEN_EGROUP, where, &
+        'refused inside an open wrapper NCCL group (end_group first)', &
+        stat, errmsg)
+      pen_group_guard = .true.
+#endif
+    end if
+  end function pen_group_guard
+
+  logical function pen_guard(pd, where, stat, errmsg)
+    !! Guards common to every transpose/halo entry point: dead decomp,
+    !! then the open-group refusal.
+    type(pencil_decomp), intent(in) :: pd
+    character(*), intent(in)            :: where
+    integer,      intent(out), optional :: stat
+    character(*), intent(out), optional :: errmsg
+    pen_guard = .true.
+    if (.not. pd%live_) then
+      call pen_fail(EDC_PEN_EDEAD, where, 'pencil_decomp is not live', &
+                    stat, errmsg)
+      return
+    end if
+    if (pen_group_guard(where, stat, errmsg)) return
+    pen_guard = .false.
+  end function pen_guard
+
+  logical function pen_shape_guard(pd, got, ax, where, argname, stat, errmsg)
+    !! Rank-3 forms validate the caller's array shape against
+    !! the owning pencil's memory-order (halo-inflated) pshape — the
+    !! safety the flat rank-1 forms cannot have (cuDecomp validates only
+    !! null pointers; a wrong-size flat buffer is silent OOB).
+    type(pencil_decomp), intent(in) :: pd
+    integer,      intent(in)            :: got(3), ax
+    character(*), intent(in)            :: where, argname
+    integer,      intent(out), optional :: stat
+    character(*), intent(out), optional :: errmsg
+    character(160) :: msg
+    pen_shape_guard = .false.
+    if (any(got /= pd%pshape(:, ax))) then
+      write(msg, '(2a,i0,a,2(i0,","),i0,a,2(i0,","),i0,a)') argname, &
+        ' shape does not match pencil ', ax, ' — expected (', &
+        pd%pshape(:, ax), ') got (', got, ')'
+      call pen_fail(EDC_PEN_EINVAL, where, trim(msg), stat, errmsg)
+      pen_shape_guard = .true.
+    end if
+  end function pen_shape_guard
+
+  pure logical function nvshmem_family(config)
+    !! Does this (post-autotune) config make cudecompMalloc/
+    !! cudecompFree symmetric-heap COLLECTIVES? cuDecomp uses the
+    !! NVSHMEM allocator when EITHER backend is NVSHMEM-family.
+    type(cudecompGridDescConfig), intent(in) :: config
+    nvshmem_family = &
+      config%transpose_comm_backend == CUDECOMP_TRANSPOSE_COMM_NVSHMEM     .or. &
+      config%transpose_comm_backend == CUDECOMP_TRANSPOSE_COMM_NVSHMEM_PL  .or. &
+      config%transpose_comm_backend == CUDECOMP_TRANSPOSE_COMM_NVSHMEM_SM  .or. &
+      config%halo_comm_backend      == CUDECOMP_HALO_COMM_NVSHMEM          .or. &
+      config%halo_comm_backend      == CUDECOMP_HALO_COMM_NVSHMEM_BLOCKING
+  end function nvshmem_family
+
+  subroutine pen_rc(rc, where, stat, errmsg)
+    !! Map a cuDecomp operation result onto the stat/errmsg surface.
+    integer,      intent(in)            :: rc
+    character(*), intent(in)            :: where
+    integer,      intent(out), optional :: stat
+    character(*), intent(out), optional :: errmsg
+    character(96) :: msg
+    if (rc == CUDECOMP_RESULT_SUCCESS) then
+      call pen_ok(stat, errmsg)
+    else
+      write(msg, '(a,i0,a)') 'operation failed (cudecompResult ', rc, ')'
+      call pen_fail(EDC_PEN_EOP, where, trim(msg), stat, errmsg)
+    end if
+  end subroutine pen_rc
+
+  function node_tier() result(tier)
+    !! Interconnect tier of every visible GPU (cudafor + NVML discovery,
+    !! no NCCL); TIER_UNKNOWN when discovery fails or one GPU is visible.
+    integer :: tier
+    type(gpu_topology) :: topo
+    integer :: rc, ndev, lstat, i
+    tier = TIER_UNKNOWN
+    rc = cudaGetDeviceCount(ndev)
+    if (rc /= cudaSuccess .or. ndev < 1) return
+    call discover(topo, [(i, i = 0, ndev-1)], stat=lstat)
+    if (lstat == 0) tier = classify_tier(topo)
+  end function node_tier
+
+  subroutine pencil_host_policy(shared, lrank)
+    !! Node-local host policy (edc_host) for the pencil path: rank 0 of the
+    !! node consults the cached verdict or runs the edc_probe child, the
+    !! verdict is broadcast, every local rank applies the same NCCL
+    !! environment. Skipped when every rank of the node already applied the
+    !! policy (a communicator create ran first). Collective over `shared`.
+    type(MPI_Comm), intent(in) :: shared
+    integer,        intent(in) :: lrank
+    type(gpu_topology) :: topo
+    type(host_verdict) :: hv
+    integer :: hv_i(HOST_ENC_INTS), rc, ndev, lstat, tier, i
+    real    :: hv_r(HOST_ENC_REALS)
+    logical :: done, all_done
+    done = host_policy_done()
+    call MPI_Allreduce(done, all_done, 1, MPI_LOGICAL, MPI_LAND, shared)
+    if (all_done) return
+    hv_i = 0
+    hv_i(1) = HOST_VERDICT_UNKNOWN
+    hv_r = -1.0
+    tier = TIER_UNKNOWN
+    rc = cudaGetDeviceCount(ndev)
+    if (rc /= cudaSuccess) ndev = 0
+    if (ndev >= 1) then
+      call discover(topo, [(i, i = 0, ndev-1)], stat=lstat)
+      if (lstat == 0) tier = classify_tier(topo)
+    end if
+    if (lrank == 0 .and. ndev >= 1 .and. .not. done) then
+      call apply_host_policy([(i, i = 0, ndev-1)], tier, hv)
+      call host_verdict_encode(hv, hv_i, hv_r)
+    end if
+    call MPI_Bcast(hv_i, HOST_ENC_INTS,  MPI_INTEGER, 0, shared)
+    call MPI_Bcast(hv_r, HOST_ENC_REALS, MPI_REAL,    0, shared)
+    if (lrank /= 0 .and. ndev >= 1 .and. .not. done) then
+      call host_verdict_decode(hv_i, hv_r, hv)
+      call host_policy_adopt(hv, tier, ndev)
+    end if
+  end subroutine pencil_host_policy
+
+  subroutine pencil_create(comm, pd, gdims, pdims, halo, periodic, &
+                           autotune, nccl_backends, nvshmem_backends, &
+                           stat, errmsg)
+    !! Collective over `comm`: validation, device re-pin, cudecompInit,
+    !! grid-descriptor create (with backend forcing and autotune
+    !! options), pencil-info mirrors, and the shared workspace — every
+    !! failable step under the failure-agreement discipline. Re-create
+    !! over a live pd is destroy-first (pd is intent(inout); a live
+    !! decomp must never be silently overwritten).
+    !!
+    !! pdims: the cuDecomp 2D process grid; product must equal the comm
+    !! size. [0,0] requests process-grid autotune and needs
+    !! autotune=.true. as well. nccl_backends=.true. forces cuDecomp's
+    !! NCCL transpose+halo backends; default leaves cuDecomp's
+    !! config defaults (MPI backends). COMBINED with autotune=.true. the
+    !! forced enum is superseded by backend autotune restricted to the
+    !! forced family (NCCL or NVSHMEM alike) —
+    !! pd%transpose_backend / pd%halo_backend record the truth.
+    !!
+    !! nvshmem_backends=.true. (needs an NVSHMEM-enabled cuDecomp
+    !! install) forces the
+    !! NVSHMEM transpose+halo backends; mutually exclusive with
+    !! nccl_backends (agreed EINVAL). Data buffers fed to NVSHMEM ops
+    !! must be SYMMETRIC — allocate them with pencil_alloc. Alloc/
+    !! dealloc/destroy are then symmetric-heap COLLECTIVES (call on
+    !! every rank together; pd%nvshmem_backends is the rank-local way
+    !! to know). Note pd%ws_bytes may understate the actual symmetric
+    !! allocation on ranks below the comm max (internal MAX reduce),
+    !! and the first NVSHMEM handle pins the comm family for process
+    !! lifetime (a later non-congruent comm gets a symmetric EDESC).
+    !! Autotune within the family measures NVSHMEM/NVSHMEM_PL/
+    !! NVSHMEM_SM; on boxes where an _SM trial hangs, exclude it via
+    !! CUDECOMP_AUTOTUNE_TRANSPOSE_BACKENDS=^NVSHMEM_SM.
+    !! A REFUSED create (any agreed validation failure, incl. the
+    !! open-group refusal) leaves pd untouched: a live decomp survives
+    !! a refused re-create.
+    type(MPI_Comm),      intent(in)    :: comm
+    type(pencil_decomp), intent(inout) :: pd
+    integer,             intent(in)           :: gdims(3)
+    integer,             intent(in)           :: pdims(2)
+    integer,             intent(in),  optional :: halo(3)
+    logical,             intent(in),  optional :: periodic(3)
+    logical,             intent(in),  optional :: autotune
+    logical,             intent(in),  optional :: nccl_backends
+    logical,             intent(in),  optional :: nvshmem_backends
+    integer,             intent(out), optional :: stat
+    character(*),        intent(out), optional :: errmsg
+
+    integer :: nranks, myrank, lrank, ndev, rc, fail, ax, dstat
+    integer :: halo_(3)
+    logical :: periodic_(3), autotune_, ncclb_, nvshmemb_, booted
+    type(MPI_Comm) :: shared
+    type(cudecompGridDescConfig) :: config
+    type(cudecompGridDescAutotuneOptions) :: opts
+    type(cudecompPencilInfo) :: pinfo
+    integer(int64) :: ws_el, hw_el
+    character(512) :: msg
+    character(256) :: dmsg
+
+    halo_     = 0;        if (present(halo))     halo_     = halo
+    periodic_ = .false.;  if (present(periodic)) periodic_ = periodic
+    autotune_ = .false.;  if (present(autotune)) autotune_ = autotune
+    ncclb_    = .false.;  if (present(nccl_backends)) ncclb_ = nccl_backends
+    nvshmemb_ = .false.;  if (present(nvshmem_backends)) nvshmemb_ = nvshmem_backends
+
+    call MPI_Comm_size(comm, nranks)
+    call MPI_Comm_rank(comm, myrank)
+
+    ! ---- rank-local validation (NO MPI, NO teardown in this block),
+    ! then the device re-pin, then agree (step a). The
+    ! node-local-rank split is a COLLECTIVE, so it runs UNCONDITIONALLY
+    ! on every rank — folding it into a validation-passed branch
+    ! recreates the mismatched-collective deadlock this discipline
+    ! exists to prevent (caught live by t70's divergent-validity case:
+    ! rank 0's split met rank 1's allreduce). An agreed refusal here
+    ! leaves pd UNTOUCHED — a live decomp survives a refused re-create.
+    fail = 0
+    msg  = ''
+    ! The open-group refusal is part of
+    ! the AGREED validation, not a rank-local early return — creates
+    ! bootstrap cuDecomp's NCCL comm (forced NCCL/autotune), and the agreement
+    ! itself is MPI-only, which an open NCCL group does not affect, so
+    ! even divergent group state returns one agreed EDC_PEN_EGROUP on
+    ! every rank instead of stranding peers in the bootstrap.
+    if (group_depth > 0) then
+#ifdef EDC_DEBUG
+      print *, 'edc FATAL: pencil_create: called inside an '// &
+        'open wrapper NCCL group (open-group hazard)'
+      error stop
+#else
+      fail = EDC_PEN_EGROUP
+      msg  = 'refused inside an open wrapper NCCL group (end_group first)'
+#endif
+    end if
+    if (fail /= 0) then
+      continue
+    else if (any(gdims < 1)) then
+      fail = EDC_PEN_EINVAL
+      msg  = 'gdims must all be >= 1'
+    else if (any(halo_ < 0)) then
+      fail = EDC_PEN_EINVAL
+      msg  = 'halo depths must be >= 0'
+    else if (ncclb_ .and. nvshmemb_) then
+      fail = EDC_PEN_EINVAL
+      msg  = 'nccl_backends and nvshmem_backends are mutually exclusive'
+    else if (all(pdims == 0)) then
+      if (.not. autotune_) then
+        fail = EDC_PEN_EINVAL
+        msg  = 'pdims=[0,0] (process-grid autotune) requires autotune=.true.'
+      end if
+    else if (any(pdims < 1)) then
+      fail = EDC_PEN_EINVAL
+      msg  = 'pdims components must both be >= 1 (or both 0 with autotune)'
+    else if (pdims(1) * pdims(2) /= nranks) then
+      write(msg, '(a,i0,a,i0,a,i0)') 'pdims ', pdims(1), 'x', pdims(2), &
+        ' does not factor the communicator size ', nranks
+      fail = EDC_PEN_EINVAL
+    end if
+
+    ! node-local device pin BEFORE cudecompInit (cuDecomp idiom; matches
+    ! the documented re-pin rule). Collective part
+    ! unconditional (above); the CUDA part is rank-local. Guard ndev==0
+    ! (mod(lrank, 0) is a SIGFPE).
+    call MPI_Comm_split_type(comm, MPI_COMM_TYPE_SHARED, myrank, &
+                             MPI_INFO_NULL, shared)
+    call MPI_Comm_rank(shared, lrank)
+    ! Host policy hook: when pencil_create is this process's first edc
+    ! entry (pencil-first applications), the same pre-init policy the
+    ! communicator creates apply runs here, BEFORE cudecompInit can make
+    ! the process's first NCCL init (collective over `shared`).
+    call pencil_host_policy(shared, lrank)
+    call MPI_Comm_free(shared)
+    if (fail == 0) then
+      rc = cudaGetDeviceCount(ndev)
+      if (rc /= cudaSuccess .or. ndev < 1) then
+        fail = EDC_PEN_EINVAL
+        msg  = 'no CUDA device visible to this rank'
+      else
+        rc = cudaSetDevice(mod(lrank, ndev))
+        if (rc /= cudaSuccess) then
+          fail = rc
+          msg  = 'cudaSetDevice failed pinning the node-local device'
+        end if
+      end if
+    end if
+
+    call agree_args(comm, fail, msg, gdims, pdims, halo_, periodic_, &
+                    autotune_, ncclb_, nvshmemb_)
+    if (fail /= 0) then
+      ! refusal with pd untouched: a live decomp survives a refused
+      ! re-create
+      call peer_msg(fail, msg)
+      call pen_fail(fail, 'pencil_create', trim(msg), stat, errmsg)
+      return
+    end if
+
+    ! ---- destroy-first re-create inside its OWN agreement window:
+    ! the old decomp's teardown contains collectives
+    ! (cudecompFinalize frees cuDecomp's internal comms), so its outcome
+    ! is captured LOCALLY (never error-stops) and agreed before any rank
+    ! may proceed to cudecompInit. Teardown always completes on every
+    ! rank (leak over UB), so all ranks execute the same collective
+    ! sequence; only the rc differs — which the agreement publishes.
+    if (pd%live_) then
+      call pencil_destroy(pd, stat=dstat, errmsg=dmsg)
+      if (dstat /= 0) then
+        fail = dstat
+        msg  = 're-create teardown: '//trim(dmsg)
+      end if
+    end if
+    call agree(comm, fail)
+    if (fail /= 0) then
+      call peer_msg(fail, msg)
+      call pen_fail(fail, 'pencil_create', trim(msg), stat, errmsg)
+      return
+    end if
+
+    ! ---- cudecompInit (collective inside), then agree (step b)
+    booted = .false.
+    rc = cudecompInit(pd%handle_, comm%MPI_VAL)
+    if (rc /= CUDECOMP_RESULT_SUCCESS) then
+      fail = EDC_PEN_EBOOT
+      write(msg, '(a,i0,a)') 'cudecompInit failed (cudecompResult ', rc, ')'
+    else
+      booted = .true.
+    end if
+    call agree(comm, fail)
+    if (fail /= 0) then
+      ! conditional reverse unwind: only ranks that booted finalize
+      if (booted) rc = cudecompFinalize(pd%handle_)
+      call peer_msg(fail, msg)
+      call pen_fail(fail, 'pencil_create', trim(msg), stat, errmsg)
+      return
+    end if
+
+    ! ---- grid descriptor (collective inside: allreduce; NCCL bootstrap
+    ! when an NCCL backend is selected), then agree (step c).
+    ! Config/options are VARIABLES: the Fortran wrappers mutate and
+    ! restore index-base fields in place.
+    rc = cudecompGridDescConfigSetDefaults(config)
+    if (rc == CUDECOMP_RESULT_SUCCESS) then
+      config%gdims = gdims
+      config%pdims = pdims
+      if (ncclb_) then
+        config%transpose_comm_backend = CUDECOMP_TRANSPOSE_COMM_NCCL
+        config%halo_comm_backend      = CUDECOMP_HALO_COMM_NCCL
+      end if
+      if (nvshmemb_) then
+        ! forced NVSHMEM transpose+halo backends;
+        ! data buffers must then come from cudecompMalloc (symmetric)
+        config%transpose_comm_backend = CUDECOMP_TRANSPOSE_COMM_NVSHMEM
+        config%halo_comm_backend      = CUDECOMP_HALO_COMM_NVSHMEM
+      end if
+      if (autotune_) then
+        ! NVSHMEM family autotune on a PCIe host: the NVSHMEM_SM transpose
+        ! candidate hangs inside cuDecomp's autotune trials there
+        ! (cuDecomp has no per-candidate timeout), while
+        ! the forced backend passes. Exclude it through cuDecomp's own
+        ! candidate filter unless the user set the variable.
+        if (nvshmemb_ .and. .not. env_is_set('CUDECOMP_AUTOTUNE_TRANSPOSE_BACKENDS')) then
+          if (node_tier() /= TIER_NVLINK) then
+            call set_env('CUDECOMP_AUTOTUNE_TRANSPOSE_BACKENDS', '^NVSHMEM_SM')
+            if (myrank == 0) print '(a)', ' edc note: NVSHMEM autotune on a PCIe tier: '// &
+              'CUDECOMP_AUTOTUNE_TRANSPOSE_BACKENDS=^NVSHMEM_SM applied'
+          end if
+        end if
+        rc = cudecompGridDescAutotuneOptionsSetDefaults(opts)
+        if (rc == CUDECOMP_RESULT_SUCCESS) then
+          ! SetDefaults leaves backend autotune OFF — enable it
+          ! explicitly; r8 autotune dtype; halo autotune only when the
+          ! decomp is halo-created, with the create-time extents/periods.
+          opts%dtype = CUDECOMP_DOUBLE
+          opts%autotune_transpose_backend = .true.
+          ! NVSHMEM candidates were once excluded outright; the d2/d3/d4
+          ! lifecycle below makes the symmetric-heap collective
+          ! malloc/free safe, so they are enabled exactly when the caller
+          ! asked for the family. Family restriction is uniform: a forced
+          ! family + autotune measures within that family only.
+          opts%disable_nvshmem_backends = .not. nvshmemb_
+          if (ncclb_) opts%disable_mpi_backends = .true.
+          if (nvshmemb_) then
+            opts%disable_mpi_backends  = .true.
+            opts%disable_nccl_backends = .true.
+          end if
+          if (any(halo_ > 0)) then
+            opts%autotune_halo_backend = .true.
+            opts%halo_extents = halo_
+            opts%halo_periods = periodic_
+          end if
+          rc = cudecompGridDescCreate(pd%handle_, pd%gd_, config, opts)
+        end if
+      else
+        rc = cudecompGridDescCreate(pd%handle_, pd%gd_, config)
+      end if
+    end if
+    if (rc /= CUDECOMP_RESULT_SUCCESS) then
+      fail = EDC_PEN_EDESC
+      write(msg, '(a,i0,a)') 'grid-descriptor create failed (cudecompResult ', &
+        rc, ')'
+    else
+      ! post-create readback: autotune may have chosen pdims/backends
+      rc = cudecompGetGridDescConfig(pd%handle_, pd%gd_, config)
+      if (rc /= CUDECOMP_RESULT_SUCCESS) then
+        fail = EDC_PEN_EDESC
+        write(msg, '(a,i0,a)') 'grid-config readback failed (cudecompResult ', &
+          rc, ')'
+      end if
+    end if
+    call agree(comm, fail)
+    if (fail /= 0) then
+      ! Unwind policy: cudecompGridDescDestroy is itself collective, and
+      ! after a DIVERGENT create outcome only some ranks hold a live
+      ! descriptor — a conditional destroy would mismatch. The partial
+      ! descriptor is deliberately LEAKED (documented) and the handle,
+      ! live on every rank at this point, is finalized collectively.
+      rc = cudecompFinalize(pd%handle_)
+      call peer_msg(fail, msg)
+      call pen_fail(fail, 'pencil_create', trim(msg), stat, errmsg)
+      return
+    end if
+
+    ! ---- pencil info mirrors + workspace (rank-local), then agree
+    ! (step d). Workspace sizing is ELEMENT-denominated end to end:
+    ! queries return dtype elements; the shared real64 buffer is
+    ! ws_bytes/8 elements where ws_bytes covers the largest dtype (c8).
+    do ax = 1, 3
+      rc = cudecompGetPencilInfo(pd%handle_, pd%gd_, pinfo, ax, halo_)
+      if (rc /= CUDECOMP_RESULT_SUCCESS) then
+        fail = EDC_PEN_EDESC
+        write(msg, '(a,i0,a,i0,a)') 'pencil-info query (axis ', ax, &
+          ') failed (cudecompResult ', rc, ')'
+        exit
+      end if
+      pd%pshape(:, ax) = pinfo%shape
+      pd%plo(:, ax)    = pinfo%lo
+      pd%phi(:, ax)    = pinfo%hi
+      pd%porder(:, ax) = pinfo%order
+      pd%pcount(ax)    = pinfo%size
+    end do
+    if (fail == 0) then
+      rc = cudecompGetTransposeWorkspaceSize(pd%handle_, pd%gd_, ws_el)
+      if (rc /= CUDECOMP_RESULT_SUCCESS) then
+        fail = EDC_PEN_EWORK
+        msg  = 'transpose workspace sizing failed'
+      else if (any(halo_ > 0)) then
+        do ax = 1, 3
+          rc = cudecompGetHaloWorkspaceSize(pd%handle_, pd%gd_, ax, halo_, hw_el)
+          if (rc /= CUDECOMP_RESULT_SUCCESS) then
+            fail = EDC_PEN_EWORK
+            msg  = 'halo workspace sizing failed'
+            exit
+          end if
+          ws_el = max(ws_el, hw_el)
+        end do
+      end if
+    end if
+    ! ---- step d split d2/d3/d4: the
+    ! workspace malloc is rank-local for MPI/NCCL backends but a
+    ! SYMMETRIC-HEAP COLLECTIVE under the NVSHMEM family (nvshmem_malloc
+    ! + an MPI_Allreduce inside cudecompMalloc), so it must run
+    ! UNCONDITIONALLY on every surviving rank — an earlier order skipped
+    ! it behind the fail branch (the t70 strand class, latent only
+    ! while NVSHMEM was excluded). The reorder is agreed-code-preserving
+    ! for the MPI/NCCL family except divergent multi-failure attribution
+    ! (EDESC may now win over EWORK — fault-injection-only distinction).
+    call agree(comm, fail)                                       ! d2
+    if (fail /= 0) then
+      ! no workspace exists on any rank yet; every rank holds a live
+      ! descriptor, so the collective destroy + finalize run consistently
+      rc = cudecompGridDescDestroy(pd%handle_, pd%gd_)
+      rc = cudecompFinalize(pd%handle_)
+      call peer_msg(fail, msg)
+      call pen_fail(fail, 'pencil_create', trim(msg), stat, errmsg)
+      return
+    end if
+    pd%ws_bytes = 16_int64 * ws_el          ! c8 = largest enabled dtype
+    rc = cudecompMalloc(pd%handle_, pd%gd_, pd%work_, pd%ws_bytes / 8_int64)  ! d3
+    if (rc /= CUDECOMP_RESULT_SUCCESS) then
+      fail = EDC_PEN_EWORK
+      write(msg, '(a,i0,a,i0,a)') 'workspace allocation of ', &
+        pd%ws_bytes, ' bytes failed (cudecompResult ', rc, ')'
+      pd%work_ => null()
+    end if
+    call agree(comm, fail)                                       ! d4
+    if (fail /= 0) then
+      ! Free-where-held is RANK-LOCAL and valid only for the MPI/NCCL
+      ! family. Under the NVSHMEM family the free is itself a
+      ! symmetric-heap collective and the failed rank holds nothing, so
+      ! a conditional collective free would mismatch — the partial
+      ! symmetric allocation is deliberately left: the descriptor
+      ! destroy + finalize below drop cuDecomp's nvshmem runtime
+      ! refcount and reclaim the heap wholesale (transient, not a
+      ! process-lifetime leak). Verified: nvshmem_malloc failure
+      ! RETURNS an rc symmetrically on this stack (no abort), so this
+      ! branch is live, reachable code.
+      if (associated(pd%work_) .and. .not. nvshmem_family(config)) then
+        rc = cudecompFree(pd%handle_, pd%gd_, pd%work_)
+      end if
+      pd%work_ => null()
+      pd%ws_bytes = 0
+      rc = cudecompGridDescDestroy(pd%handle_, pd%gd_)
+      rc = cudecompFinalize(pd%handle_)
+      call peer_msg(fail, msg)
+      call pen_fail(fail, 'pencil_create', trim(msg), stat, errmsg)
+      return
+    end if
+
+    pd%gdims             = gdims
+    pd%pdims             = config%pdims        ! post-autotune truth
+    pd%halo              = halo_
+    pd%periodic          = periodic_
+    pd%nranks            = nranks
+    pd%my_rank           = myrank
+    pd%nccl_backends     = ncclb_
+    pd%nvshmem_backends  = nvshmemb_
+    pd%autotuned         = autotune_
+    pd%transpose_backend = config%transpose_comm_backend
+    pd%halo_backend      = config%halo_comm_backend
+    pd%comm_             = comm
+    pd%live_             = .true.
+    call pen_ok(stat, errmsg)
+  end subroutine pencil_create
+
+  subroutine pencil_destroy(pd, stat, errmsg)
+    !! Collective over the creating comm (grid-descriptor destroy and
+    !! finalize free cuDecomp's internal communicators). Destroying a
+    !! never-created/dead pd is a success no-op. Teardown is strict
+    !! reverse order — workspace, descriptor, handle — every rc checked;
+    !! the FIRST failure is reported but the teardown runs to completion
+    !! (leak over UB). Under the NVSHMEM family
+    !! (pd%nvshmem_backends — the rank-local observable) the workspace
+    !! free AND the descriptor destroy are symmetric-heap COLLECTIVES;
+    !! never call destroy under divergent liveness (the same SPMD
+    !! discipline as create). The Free -> GridDescDestroy -> Finalize
+    !! order is required by cuDecomp and must never become conditional.
+    type(pencil_decomp), intent(inout)        :: pd
+    integer,             intent(out), optional :: stat
+    character(*),        intent(out), optional :: errmsg
+    integer :: rc, first_bad
+    character(160) :: what
+    character(200) :: msg
+
+    if (.not. pd%live_) then
+      call pen_ok(stat, errmsg)
+      return
+    end if
+    ! Teardown of an NCCL-backed decomp runs
+    ! ncclCommDestroy inside cuDecomp — refused in an open wrapper group
+    ! (rank-local, matching the ops guards; the create side folds the
+    ! same check into its agreement, and divergent group state across
+    ! ranks is the caller SPMD-violation class the debug tree
+    ! error-stops on). The dead-pd no-op above stays group-exempt.
+    if (pen_group_guard('pencil_destroy', stat, errmsg)) return
+    pd%live_  = .false.   ! dead even if a step complains
+    first_bad = 0
+    what      = ''
+    if (associated(pd%work_)) then
+      rc = cudecompFree(pd%handle_, pd%gd_, pd%work_)
+      pd%work_ => null()
+      if (rc /= CUDECOMP_RESULT_SUCCESS) then
+        first_bad = rc
+        what      = 'cudecompFree'
+      end if
+    end if
+    rc = cudecompGridDescDestroy(pd%handle_, pd%gd_)
+    if (rc /= CUDECOMP_RESULT_SUCCESS .and. first_bad == 0) then
+      first_bad = rc
+      what      = 'cudecompGridDescDestroy'
+    end if
+    rc = cudecompFinalize(pd%handle_)
+    if (rc /= CUDECOMP_RESULT_SUCCESS .and. first_bad == 0) then
+      first_bad = rc
+      what      = 'cudecompFinalize'
+    end if
+    pd%ws_bytes = 0
+    if (first_bad /= 0) then
+      write(msg, '(3a,i0,a)') trim(what), ' failed', &
+        ' (cudecompResult ', first_bad, ')'
+      call pen_fail(EDC_PEN_EBOOT, 'pencil_destroy', trim(msg), stat, errmsg)
+      return
+    end if
+    call pen_ok(stat, errmsg)
+  end subroutine pencil_destroy
+
+
+  subroutine pa_r8(pd, ptr, nelems, stat, errmsg)
+    type(pencil_decomp), intent(inout) :: pd
+    real(real64), device, pointer, intent(out) :: ptr(:)
+    integer(int64), intent(in)          :: nelems
+    integer,      intent(out), optional :: stat
+    character(*), intent(out), optional :: errmsg
+    integer :: rc
+    character(96) :: m
+    ptr => null()
+    if (pen_guard(pd, 'pencil_alloc', stat, errmsg)) return
+    if (nelems < 1) then
+      call pen_fail(EDC_PEN_EINVAL, 'pencil_alloc', &
+                    'element count must be >= 1', stat, errmsg)
+      return
+    end if
+    rc = cudecompMalloc(pd%handle_, pd%gd_, ptr, nelems)
+    if (rc /= CUDECOMP_RESULT_SUCCESS) then
+      ptr => null()
+      write(m, '(a,i0,a,i0,a)') 'allocation of ', nelems, &
+        ' elements failed (cudecompResult ', rc, ')'
+      call pen_fail(EDC_PEN_EWORK, 'pencil_alloc', trim(m), stat, errmsg)
+      return
+    end if
+    call pen_ok(stat, errmsg)
+  end subroutine pa_r8
+
+  subroutine pf_r8(pd, ptr, stat, errmsg)
+    type(pencil_decomp), intent(inout) :: pd
+    real(real64), device, pointer, intent(inout) :: ptr(:)
+    integer,      intent(out), optional :: stat
+    character(*), intent(out), optional :: errmsg
+    integer :: rc
+    if (pen_guard(pd, 'pencil_dealloc', stat, errmsg)) return
+    if (.not. associated(ptr)) then
+      call pen_ok(stat, errmsg)          ! idempotent no-op
+      return
+    end if
+    rc = cudecompFree(pd%handle_, pd%gd_, ptr)
+    ptr => null()
+    if (rc /= CUDECOMP_RESULT_SUCCESS) then
+      call pen_fail(EDC_PEN_EWORK, 'pencil_dealloc', &
+                    'cudecompFree failed', stat, errmsg)
+      return
+    end if
+    call pen_ok(stat, errmsg)
+  end subroutine pf_r8
+
+  subroutine pa_r4(pd, ptr, nelems, stat, errmsg)
+    type(pencil_decomp), intent(inout) :: pd
+    real(real32), device, pointer, intent(out) :: ptr(:)
+    integer(int64), intent(in)          :: nelems
+    integer,      intent(out), optional :: stat
+    character(*), intent(out), optional :: errmsg
+    integer :: rc
+    character(96) :: m
+    ptr => null()
+    if (pen_guard(pd, 'pencil_alloc', stat, errmsg)) return
+    if (nelems < 1) then
+      call pen_fail(EDC_PEN_EINVAL, 'pencil_alloc', &
+                    'element count must be >= 1', stat, errmsg)
+      return
+    end if
+    rc = cudecompMalloc(pd%handle_, pd%gd_, ptr, nelems)
+    if (rc /= CUDECOMP_RESULT_SUCCESS) then
+      ptr => null()
+      write(m, '(a,i0,a,i0,a)') 'allocation of ', nelems, &
+        ' elements failed (cudecompResult ', rc, ')'
+      call pen_fail(EDC_PEN_EWORK, 'pencil_alloc', trim(m), stat, errmsg)
+      return
+    end if
+    call pen_ok(stat, errmsg)
+  end subroutine pa_r4
+
+  subroutine pf_r4(pd, ptr, stat, errmsg)
+    type(pencil_decomp), intent(inout) :: pd
+    real(real32), device, pointer, intent(inout) :: ptr(:)
+    integer,      intent(out), optional :: stat
+    character(*), intent(out), optional :: errmsg
+    integer :: rc
+    if (pen_guard(pd, 'pencil_dealloc', stat, errmsg)) return
+    if (.not. associated(ptr)) then
+      call pen_ok(stat, errmsg)          ! idempotent no-op
+      return
+    end if
+    rc = cudecompFree(pd%handle_, pd%gd_, ptr)
+    ptr => null()
+    if (rc /= CUDECOMP_RESULT_SUCCESS) then
+      call pen_fail(EDC_PEN_EWORK, 'pencil_dealloc', &
+                    'cudecompFree failed', stat, errmsg)
+      return
+    end if
+    call pen_ok(stat, errmsg)
+  end subroutine pf_r4
+
+  subroutine pa_c8(pd, ptr, nelems, stat, errmsg)
+    type(pencil_decomp), intent(inout) :: pd
+    complex(real64), device, pointer, intent(out) :: ptr(:)
+    integer(int64), intent(in)          :: nelems
+    integer,      intent(out), optional :: stat
+    character(*), intent(out), optional :: errmsg
+    integer :: rc
+    character(96) :: m
+    ptr => null()
+    if (pen_guard(pd, 'pencil_alloc', stat, errmsg)) return
+    if (nelems < 1) then
+      call pen_fail(EDC_PEN_EINVAL, 'pencil_alloc', &
+                    'element count must be >= 1', stat, errmsg)
+      return
+    end if
+    rc = cudecompMalloc(pd%handle_, pd%gd_, ptr, nelems)
+    if (rc /= CUDECOMP_RESULT_SUCCESS) then
+      ptr => null()
+      write(m, '(a,i0,a,i0,a)') 'allocation of ', nelems, &
+        ' elements failed (cudecompResult ', rc, ')'
+      call pen_fail(EDC_PEN_EWORK, 'pencil_alloc', trim(m), stat, errmsg)
+      return
+    end if
+    call pen_ok(stat, errmsg)
+  end subroutine pa_c8
+
+  subroutine pf_c8(pd, ptr, stat, errmsg)
+    type(pencil_decomp), intent(inout) :: pd
+    complex(real64), device, pointer, intent(inout) :: ptr(:)
+    integer,      intent(out), optional :: stat
+    character(*), intent(out), optional :: errmsg
+    integer :: rc
+    if (pen_guard(pd, 'pencil_dealloc', stat, errmsg)) return
+    if (.not. associated(ptr)) then
+      call pen_ok(stat, errmsg)          ! idempotent no-op
+      return
+    end if
+    rc = cudecompFree(pd%handle_, pd%gd_, ptr)
+    ptr => null()
+    if (rc /= CUDECOMP_RESULT_SUCCESS) then
+      call pen_fail(EDC_PEN_EWORK, 'pencil_dealloc', &
+                    'cudecompFree failed', stat, errmsg)
+      return
+    end if
+    call pen_ok(stat, errmsg)
+  end subroutine pf_c8
+
+  subroutine pa_c4(pd, ptr, nelems, stat, errmsg)
+    type(pencil_decomp), intent(inout) :: pd
+    complex(real32), device, pointer, intent(out) :: ptr(:)
+    integer(int64), intent(in)          :: nelems
+    integer,      intent(out), optional :: stat
+    character(*), intent(out), optional :: errmsg
+    integer :: rc
+    character(96) :: m
+    ptr => null()
+    if (pen_guard(pd, 'pencil_alloc', stat, errmsg)) return
+    if (nelems < 1) then
+      call pen_fail(EDC_PEN_EINVAL, 'pencil_alloc', &
+                    'element count must be >= 1', stat, errmsg)
+      return
+    end if
+    rc = cudecompMalloc(pd%handle_, pd%gd_, ptr, nelems)
+    if (rc /= CUDECOMP_RESULT_SUCCESS) then
+      ptr => null()
+      write(m, '(a,i0,a,i0,a)') 'allocation of ', nelems, &
+        ' elements failed (cudecompResult ', rc, ')'
+      call pen_fail(EDC_PEN_EWORK, 'pencil_alloc', trim(m), stat, errmsg)
+      return
+    end if
+    call pen_ok(stat, errmsg)
+  end subroutine pa_c4
+
+  subroutine pf_c4(pd, ptr, stat, errmsg)
+    type(pencil_decomp), intent(inout) :: pd
+    complex(real32), device, pointer, intent(inout) :: ptr(:)
+    integer,      intent(out), optional :: stat
+    character(*), intent(out), optional :: errmsg
+    integer :: rc
+    if (pen_guard(pd, 'pencil_dealloc', stat, errmsg)) return
+    if (.not. associated(ptr)) then
+      call pen_ok(stat, errmsg)          ! idempotent no-op
+      return
+    end if
+    rc = cudecompFree(pd%handle_, pd%gd_, ptr)
+    ptr => null()
+    if (rc /= CUDECOMP_RESULT_SUCCESS) then
+      call pen_fail(EDC_PEN_EWORK, 'pencil_dealloc', &
+                    'cudecompFree failed', stat, errmsg)
+      return
+    end if
+    call pen_ok(stat, errmsg)
+  end subroutine pf_c4
+
+! ====================== real64 ======================
+#define EDC_T real(real64)
+#define EDC_P_DT CUDECOMP_DOUBLE
+#define EDC_P_TXY tp_xy_r8
+#define EDC_P_TYZ tp_yz_r8
+#define EDC_P_TZY tp_zy_r8
+#define EDC_P_TYX tp_yx_r8
+#define EDC_P_HALO ph_r8
+#include "edc_pencil_ops.inc"
+#define EDC_P_TXY3 tp3_xy_r8
+#define EDC_P_TYZ3 tp3_yz_r8
+#define EDC_P_TZY3 tp3_zy_r8
+#define EDC_P_TYX3 tp3_yx_r8
+#define EDC_P_HALO3 ph3_r8
+#include "edc_pencil_ops3.inc"
+#undef EDC_P_TXY3
+#undef EDC_P_TYZ3
+#undef EDC_P_TZY3
+#undef EDC_P_TYX3
+#undef EDC_P_HALO3
+#undef EDC_T
+#undef EDC_P_DT
+#undef EDC_P_TXY
+#undef EDC_P_TYZ
+#undef EDC_P_TZY
+#undef EDC_P_TYX
+#undef EDC_P_HALO
+
+! ====================== real32 ======================
+#define EDC_T real(real32)
+#define EDC_P_DT CUDECOMP_FLOAT
+#define EDC_P_TXY tp_xy_r4
+#define EDC_P_TYZ tp_yz_r4
+#define EDC_P_TZY tp_zy_r4
+#define EDC_P_TYX tp_yx_r4
+#define EDC_P_HALO ph_r4
+#include "edc_pencil_ops.inc"
+#define EDC_P_TXY3 tp3_xy_r4
+#define EDC_P_TYZ3 tp3_yz_r4
+#define EDC_P_TZY3 tp3_zy_r4
+#define EDC_P_TYX3 tp3_yx_r4
+#define EDC_P_HALO3 ph3_r4
+#include "edc_pencil_ops3.inc"
+#undef EDC_P_TXY3
+#undef EDC_P_TYZ3
+#undef EDC_P_TZY3
+#undef EDC_P_TYX3
+#undef EDC_P_HALO3
+#undef EDC_T
+#undef EDC_P_DT
+#undef EDC_P_TXY
+#undef EDC_P_TYZ
+#undef EDC_P_TZY
+#undef EDC_P_TYX
+#undef EDC_P_HALO
+
+! ====================== complex64 ======================
+#define EDC_T complex(real64)
+#define EDC_P_DT CUDECOMP_DOUBLE_COMPLEX
+#define EDC_P_TXY tp_xy_c8
+#define EDC_P_TYZ tp_yz_c8
+#define EDC_P_TZY tp_zy_c8
+#define EDC_P_TYX tp_yx_c8
+#define EDC_P_HALO ph_c8
+#include "edc_pencil_ops.inc"
+#define EDC_P_TXY3 tp3_xy_c8
+#define EDC_P_TYZ3 tp3_yz_c8
+#define EDC_P_TZY3 tp3_zy_c8
+#define EDC_P_TYX3 tp3_yx_c8
+#define EDC_P_HALO3 ph3_c8
+#include "edc_pencil_ops3.inc"
+#undef EDC_P_TXY3
+#undef EDC_P_TYZ3
+#undef EDC_P_TZY3
+#undef EDC_P_TYX3
+#undef EDC_P_HALO3
+#undef EDC_T
+#undef EDC_P_DT
+#undef EDC_P_TXY
+#undef EDC_P_TYZ
+#undef EDC_P_TZY
+#undef EDC_P_TYX
+#undef EDC_P_HALO
+
+! ====================== complex32 ======================
+#define EDC_T complex(real32)
+#define EDC_P_DT CUDECOMP_FLOAT_COMPLEX
+#define EDC_P_TXY tp_xy_c4
+#define EDC_P_TYZ tp_yz_c4
+#define EDC_P_TZY tp_zy_c4
+#define EDC_P_TYX tp_yx_c4
+#define EDC_P_HALO ph_c4
+#include "edc_pencil_ops.inc"
+#define EDC_P_TXY3 tp3_xy_c4
+#define EDC_P_TYZ3 tp3_yz_c4
+#define EDC_P_TZY3 tp3_zy_c4
+#define EDC_P_TYX3 tp3_yx_c4
+#define EDC_P_HALO3 ph3_c4
+#include "edc_pencil_ops3.inc"
+#undef EDC_P_TXY3
+#undef EDC_P_TYZ3
+#undef EDC_P_TZY3
+#undef EDC_P_TYX3
+#undef EDC_P_HALO3
+#undef EDC_T
+#undef EDC_P_DT
+#undef EDC_P_TXY
+#undef EDC_P_TYZ
+#undef EDC_P_TZY
+#undef EDC_P_TYX
+#undef EDC_P_HALO
+
+end module edc_pencil

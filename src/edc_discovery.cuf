@@ -1,0 +1,185 @@
+module edc_discovery
+  !! Tier-1 discovery (cudafor-only — always available): device inventory,
+  !! pairwise peer-access matrix, homogeneity verdict. Combines with the
+  !! optional NVML tier (edc_nvml) to classify the interconnect
+  !! tier.
+  use cudafor
+  use edc_kinds
+  use edc_nvml
+  implicit none
+  private
+
+  public :: gpu_topology, discover, classify_tier, describe_topology
+  public :: confirm_tier_by_bandwidth, TIER_NVLINK_CONFIRM_GBS
+
+  !> Ring bandwidth per GPU per direction (GB/s, 64 MiB) above which a
+  !> pair classified as PCIe without NVML must be NVLink-connected: no
+  !> PCIe generation in the supported range reaches it (gen5 x16 tops out
+  !> near 50 GB/s usable).
+  real, parameter :: TIER_NVLINK_CONFIRM_GBS = 60.0
+
+  type :: gpu_topology
+    !! Snapshot of the GPU clique as seen by the CUDA runtime (+ NVML
+    !! ancestry when available).
+    integer :: ndevices = 0
+    integer, allocatable :: devs(:)         !! CUDA device ids in the clique
+    character(len=256), allocatable :: names(:)
+    integer, allocatable :: cc_major(:), cc_minor(:)
+    integer(8), allocatable :: total_mem(:) !! bytes
+    logical, allocatable :: can_peer(:,:)   !! cudaDeviceCanAccessPeer matrix
+    logical :: homogeneous = .true.         !! same name + compute capability
+    logical :: p2p_all = .false.            !! every ordered pair peer-capable
+    logical :: any_nvlink = .false.         !! any active NVLink (NVML tier)
+    integer :: min_ancestor = -1            !! max (most distant) NVML common-
+                                            !! ancestor level over pairs; -1 when NVML absent
+  end type gpu_topology
+
+contains
+
+  subroutine discover(topo, devices, stat, errmsg)
+    !! Fill a gpu_topology for `devices` (default: all visible GPUs).
+    type(gpu_topology), intent(out)          :: topo
+    integer,           intent(in),  optional :: devices(:)
+    integer,           intent(out), optional :: stat
+    character(*),      intent(out), optional :: errmsg
+    type(cudaDeviceProp) :: prop
+    integer :: n, i, j, istat, can
+    integer :: lvl
+
+    if (present(devices)) then
+      n = size(devices)
+    else
+      istat = cudaGetDeviceCount(n)
+      call check_cuda(istat, 'discover/cudaGetDeviceCount', -1, stat, errmsg)
+      if (istat /= cudaSuccess) return
+    end if
+    topo%ndevices = n
+    allocate(topo%devs(n), topo%names(n), topo%cc_major(n), topo%cc_minor(n), &
+             topo%total_mem(n), topo%can_peer(n,n))
+    if (present(devices)) then
+      topo%devs = devices
+    else
+      topo%devs = [(i, i = 0, n-1)]
+    end if
+
+    do i = 1, n
+      istat = cudaGetDeviceProperties(prop, topo%devs(i))
+      call check_cuda(istat, 'discover/cudaGetDeviceProperties', i-1, stat, errmsg)
+      if (istat /= cudaSuccess) return
+      topo%names(i)     = prop%name
+      topo%cc_major(i)  = prop%major
+      topo%cc_minor(i)  = prop%minor
+      topo%total_mem(i) = prop%totalGlobalMem
+    end do
+
+    topo%can_peer = .false.
+    do i = 1, n
+      topo%can_peer(i,i) = .true.
+      do j = 1, n
+        if (i == j) cycle
+        istat = cudaDeviceCanAccessPeer(can, topo%devs(i), topo%devs(j))
+        if (istat == cudaSuccess) topo%can_peer(i,j) = (can == 1)
+      end do
+    end do
+    topo%p2p_all = all(topo%can_peer)
+
+    topo%homogeneous = .true.
+    do i = 2, n
+      if (trim(topo%names(i)) /= trim(topo%names(1)) .or. &
+          topo%cc_major(i) /= topo%cc_major(1) .or. &
+          topo%cc_minor(i) /= topo%cc_minor(1)) topo%homogeneous = .false.
+    end do
+
+    ! NVML tier (optional): NVLink state + most distant common ancestor.
+    topo%any_nvlink = .false.
+    topo%min_ancestor = -1
+    if (n > 1 .and. nvml_available()) then
+      do i = 1, n
+        if (nvml_nvlink_active(topo%devs(i))) topo%any_nvlink = .true.
+      end do
+      do i = 1, n
+        do j = i+1, n
+          lvl = nvml_common_ancestor(topo%devs(i), topo%devs(j))
+          if (lvl >= 0) topo%min_ancestor = max(topo%min_ancestor, lvl)
+        end do
+      end do
+    end if
+
+    if (present(stat))   stat = 0
+    if (present(errmsg)) errmsg = ''
+  end subroutine discover
+
+  function classify_tier(topo) result(tier)
+    !! Tier classification:
+    !!  - any active NVLink between clique members      -> TIER_NVLINK
+    !!  - P2P + common ancestor SINGLE/MULTIPLE (switch) -> TIER_PCIE_SWITCH
+    !!  - else (HOSTBRIDGE/NODE/SYSTEM, or no NVML)      -> TIER_PCIE_HOSTBRIDGE
+    !! p2p_all records whether peer access exists at all. Cliques of one
+    !! GPU have no interconnect: TIER_UNKNOWN. TIER_MULTINODE is assigned
+    !! by the MPI path, never here.
+    type(gpu_topology), intent(in) :: topo
+    integer :: tier
+    if (topo%ndevices < 2) then
+      tier = TIER_UNKNOWN
+    else if (topo%any_nvlink) then
+      tier = TIER_NVLINK
+    else if (topo%p2p_all .and. topo%min_ancestor >= 0 .and. &
+             topo%min_ancestor <= NVML_TOPO_MULTIPLE) then
+      tier = TIER_PCIE_SWITCH
+    else
+      tier = TIER_PCIE_HOSTBRIDGE
+    end if
+  end function classify_tier
+
+  function confirm_tier_by_bandwidth(tier, ring_aggregate_gbs, n, note) result(confirmed)
+    !! Second opinion for the classifier when NVML is unavailable
+    !! (EDC_DISABLE_NVML=1 or a broken stub link): NVLink is otherwise
+    !! detected only through NVML, so an NVLink pair classifies as
+    !! TIER_PCIE_HOSTBRIDGE. A measured ring bandwidth above
+    !! TIER_NVLINK_CONFIRM_GBS per GPU per direction proves NVLink and
+    !! promotes the tier (with one note); everything else is returned as is.
+    integer, intent(in) :: tier, n
+    real,    intent(in) :: ring_aggregate_gbs
+    logical, intent(in), optional :: note   !! print the promotion note (default .true.)
+    integer :: confirmed
+    logical :: say
+    say = .true.
+    if (present(note)) say = note
+    confirmed = tier
+    if (tier /= TIER_PCIE_HOSTBRIDGE .or. n < 2 .or. nvml_available()) return
+    if (ring_aggregate_gbs / real(n) > TIER_NVLINK_CONFIRM_GBS) then
+      confirmed = TIER_NVLINK
+      if (say) print '(a,f0.1,a)', ' edc note: NVML unavailable, tier PCIE_HOSTBRIDGE by topology, but the probe measured ', &
+        ring_aggregate_gbs / real(n), ' GB/s per GPU per direction: tier promoted to NVLINK'
+    end if
+  end function confirm_tier_by_bandwidth
+
+  subroutine describe_topology(topo)
+    !! Human-readable topology dump (doctor tool, verbose paths).
+    type(gpu_topology), intent(in) :: topo
+    integer :: i, j
+    print '(a,i0)', ' devices in clique: ', topo%ndevices
+    do i = 1, topo%ndevices
+      print '(a,i0,a,a,a,i0,a,i0,a,f7.1,a)', '   dev ', topo%devs(i), ': ', &
+        trim(topo%names(i)), '  cc', topo%cc_major(i), '.', topo%cc_minor(i), &
+        '  (', real(topo%total_mem(i))/2.0**30, ' GiB)'
+    end do
+    print '(a,l1)', ' homogeneous: ', topo%homogeneous
+    print '(a,l1)', ' peer access all pairs: ', topo%p2p_all
+    do i = 1, topo%ndevices
+      do j = 1, topo%ndevices
+        if (i /= j .and. .not. topo%can_peer(i,j)) &
+          print '(a,i0,a,i0)', '   no peer access: dev ', topo%devs(i), &
+                               ' -> dev ', topo%devs(j)
+      end do
+    end do
+    if (topo%min_ancestor >= 0) then
+      print '(a,i0,a)', ' NVML common ancestor (most distant pair): ', &
+        topo%min_ancestor, ' (10=SINGLE 20=MULTIPLE 30=HOSTBRIDGE 40=NODE 50=SYSTEM)'
+    else
+      print '(a)', ' NVML ancestry: unavailable (cudafor-only discovery)'
+    end if
+    print '(a,l1)', ' any active NVLink: ', topo%any_nvlink
+  end subroutine describe_topology
+
+end module edc_discovery

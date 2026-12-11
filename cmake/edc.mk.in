@@ -1,0 +1,23 @@
+# edc.mk — easy-distributed-cuf @EDC_VERSION_STRING@ flag line for non-CMake users
+# (generated at configure; installed to <prefix>/share/edc/edc.mk).
+# Usage in a Makefile:
+#   include $(EDC_PREFIX)/share/edc/edc.mk
+#   app: app.f90
+#   	$(EDC_FC) $(EDC_FCFLAGS) $(EDC_MPI_FCFLAGS) $< -o $@ $(EDC_LDFLAGS) $(EDC_PENCIL_LIBS) $(EDC_MPI_LIBS) $(EDC_LIBS)
+# mpi_f08.mod is needed at COMPILE time (EDC_MPI_FCFLAGS); static archive
+# order is pencil, mpi, edc; -cuda/-gpu repeat on the link line because
+# nvfortran device-links there. Not relocatable (absolute SDK/provider paths).
+# EDC_PREFIX is self-locating (<prefix>/share/edc/edc.mk); override on the make line if you copy the file.
+EDC_PREFIX      := $(abspath $(dir $(lastword $(MAKEFILE_LIST)))/../..)
+EDC_FC          := @CMAKE_Fortran_COMPILER@
+EDC_GPU_ARCHS   := @EDC_GPU_ARCHS@
+EDC_GPU_OPTS    := @EDC_GPU_OPTS@
+EDC_GPU_FLAG    := @EDC_GPU_FLAG_STR@
+EDC_FCFLAGS     := -cuda -cudalib=nccl -gpu=$(EDC_GPU_FLAG) -I$(EDC_PREFIX)/include/edc
+EDC_LDFLAGS     := -cuda -cudalib=nccl -gpu=$(EDC_GPU_FLAG) -L$(EDC_PREFIX)/lib -L@EDC_NVML_STUB_DIR@
+EDC_LIBS        := -ledc -lnvidia-ml
+EDC_MPI_FCFLAGS := @EDC_MK_MPI_FCFLAGS@
+EDC_MPI_LIBS    := @EDC_MK_MPI_LIBS@
+EDC_PENCIL_LIBS := @EDC_MK_PENCIL_LIBS@
+EDC_MPIRUN      := @EDC_MPIRUN@
+EDC_MPI_PROVIDER := @EDC_OMPI_DIR_REAL@

@@ -1,0 +1,53 @@
+module edc_config
+  !! User-facing communicator options carried over a default-initialized
+  !! type(ncclConfig) (the binding's derived type ships valid defaults:
+  !! magic, version, and 0x80000000 "undefined" sentinels — verified on
+  !! HPC SDK 26.3 and 26.5; no hand-construction needed).
+  !!
+  !! Used by create_from_mpi (ncclCommInitRankConfig). On the create_all
+  !! path a config is accepted and IGNORED: ncclCommInitAll takes no
+  !! config.
+  !!
+  !! Note: ncclCommInitRankConfig accepts the
+  !! PLAIN type(ncclConfig), whose binding (26.3 and 26.5 alike) exposes size/magic/version/
+  !! blocking/cgaClusterSize/minCTAs/maxCTAs/netName/splitShare — there is
+  !! NO commName component (only the unrelated ncclConfig_v22700 carries
+  !! one). comm_name therefore stays a wrapper-level label: kept on
+  !! type(config) for diagnostics, NOT forwarded to NCCL.
+  use nccl, only: ncclConfig
+  implicit none
+  private
+
+  public :: config
+
+  type :: config
+    !! Options for communicator creation.
+    logical :: blocking = .true.
+      !! .false. selects NCCL's non-blocking communicator mode.
+      !! Semantics: create_from_mpi polls
+      !! ncclCommGetAsyncError to COMPLETION before returning, so the
+      !! communicator you receive is always fully initialized. Wrapper
+      !! collectives keep blocking-style error checking — on a
+      !! non-blocking communicator a collective reporting ncclInProgress
+      !! surfaces as nonzero stat (enum value 7); poll comm%async_error
+      !! in that case, or use the default blocking mode.
+    character(len=63) :: comm_name = ''
+      !! Wrapper-level label for diagnostics/logging. Not forwarded to
+      !! NCCL (no commName in the binding's ncclConfig — see module doc).
+  contains
+    procedure :: fill_nccl
+  end type config
+
+contains
+
+  subroutine fill_nccl(self, cfg)
+    !! Produce the underlying type(ncclConfig). intent(out) resets cfg to
+    !! the binding's default initializer; only user-set fields are
+    !! overridden.
+    class(config),    intent(in)  :: self
+    type(ncclConfig), intent(out) :: cfg
+
+    cfg%blocking = merge(1, 0, self%blocking)
+  end subroutine fill_nccl
+
+end module edc_config

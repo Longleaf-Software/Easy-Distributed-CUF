@@ -1,0 +1,759 @@
+module edc_collectives
+  !! The idiomatic collective layer: generics over contiguous device arrays
+  !! of rank 1-3 in real64/real32/int32/int64, with optional op, stream,
+  !! stat, errmsg. Signature pattern:
+  !!
+  !!   call allreduce(comm, rank, send_d, recv_d [,op][,stream][,stat][,errmsg])
+  !!
+  !! rank is 0-based; the wrapper sets the rank's device (and does NOT
+  !! restore the previous device); stream defaults to comm%stream(rank);
+  !! count comes from size().
+  !!
+  !! Dispatch strategy: fpp include templates.
+  !! Typed cores take assumed-size device buffers + explicit counts; public
+  !! rank-1/2/3 specifics are plain assumed-shape (contiguous actuals
+  !! required; non-contiguous sections are refused by the compiler's
+  !! caller-side 'not sequential' fatal) and delegate by
+  !! sequence association. 4 types x 3 ranks x 8 operations = 96 specifics
+  !! from two template files.
+  use, intrinsic :: iso_fortran_env, only: real32, real64, int32, int64, int8
+  use, intrinsic :: iso_c_binding, only: c_ptr, c_loc, c_f_pointer
+  use cudafor
+  use nccl, only: ncclResult, ncclSuccess, ncclRedOp, ncclGroupStart, ncclGroupEnd, &
+                  ncclAllReduce, ncclBroadcast, ncclReduce, ncclAllGather, ncclReduceScatter, &
+                  ncclSend, ncclRecv, ncclFloat64, ncclFloat32, ncclInt32, ncclInt64
+  use edc_kinds
+  use edc_comm
+  implicit none
+  private
+
+  public :: allreduce, allreduce_inplace, broadcast, reduce, allgather, &
+            reduce_scatter, send, recv, begin_group, end_group, sync
+
+  !> The host-MPI transport's point-to-point batch (1.1).  A send or receive
+  !> posted inside a group is recorded here (sends copy their payload to a
+  !> host stash at post time, receives record their device destination) and
+  !> the whole batch is issued at the OUTERMOST end_group as one Isend/Irecv
+  !> + Waitall -- deadlock-free for any posting order, FIFO per ordered pair
+  !> under one tag, i.e. NCCL's pairing semantics.  Outside a group an op is
+  !> issued immediately (as NCCL issues a lone send/recv).  Single-process
+  !> model: one thread, plain module state.
+  type :: ht_op_t
+    type(host_transport_t) :: ht
+    integer :: dir = 0, peer = -1, ekind = 0, count = 0
+    integer(int64) :: nbytes = 0
+    type(c_devptr) :: dp
+    integer(int8), allocatable :: stash(:)
+  end type ht_op_t
+  type(ht_op_t), allocatable, target, save :: ht_ops(:)
+  integer, save :: ht_nops = 0
+
+  interface allreduce
+    !! Reduce a device array across all ranks; result on every rank.
+    module procedure allreduce_r8_1, allreduce_r8_2, allreduce_r8_3
+    module procedure allreduce_r4_1, allreduce_r4_2, allreduce_r4_3
+    module procedure allreduce_i4_1, allreduce_i4_2, allreduce_i4_3
+    module procedure allreduce_i8_1, allreduce_i8_2, allreduce_i8_3
+  end interface allreduce
+
+  interface allreduce_inplace
+    !! Single-buffer allreduce (send == recv).
+    module procedure allreduce_inplace_r8_1, allreduce_inplace_r8_2, allreduce_inplace_r8_3
+    module procedure allreduce_inplace_r4_1, allreduce_inplace_r4_2, allreduce_inplace_r4_3
+    module procedure allreduce_inplace_i4_1, allreduce_inplace_i4_2, allreduce_inplace_i4_3
+    module procedure allreduce_inplace_i8_1, allreduce_inplace_i8_2, allreduce_inplace_i8_3
+  end interface allreduce_inplace
+
+  interface broadcast
+    !! Broadcast root's buffer to every rank.
+    module procedure broadcast_r8_1, broadcast_r8_2, broadcast_r8_3
+    module procedure broadcast_r4_1, broadcast_r4_2, broadcast_r4_3
+    module procedure broadcast_i4_1, broadcast_i4_2, broadcast_i4_3
+    module procedure broadcast_i8_1, broadcast_i8_2, broadcast_i8_3
+  end interface broadcast
+
+  interface reduce
+    !! Reduce across ranks; result lands on root only.
+    module procedure reduce_r8_1, reduce_r8_2, reduce_r8_3
+    module procedure reduce_r4_1, reduce_r4_2, reduce_r4_3
+    module procedure reduce_i4_1, reduce_i4_2, reduce_i4_3
+    module procedure reduce_i8_1, reduce_i8_2, reduce_i8_3
+  end interface reduce
+
+  interface allgather
+    !! Concatenate every rank's send buffer into every rank's recv buffer.
+    module procedure allgather_r8_1, allgather_r8_2, allgather_r8_3
+    module procedure allgather_r4_1, allgather_r4_2, allgather_r4_3
+    module procedure allgather_i4_1, allgather_i4_2, allgather_i4_3
+    module procedure allgather_i8_1, allgather_i8_2, allgather_i8_3
+  end interface allgather
+
+  interface reduce_scatter
+    !! Reduce across ranks, scatter equal blocks to each rank.
+    module procedure reduce_scatter_r8_1, reduce_scatter_r8_2, reduce_scatter_r8_3
+    module procedure reduce_scatter_r4_1, reduce_scatter_r4_2, reduce_scatter_r4_3
+    module procedure reduce_scatter_i4_1, reduce_scatter_i4_2, reduce_scatter_i4_3
+    module procedure reduce_scatter_i8_1, reduce_scatter_i8_2, reduce_scatter_i8_3
+  end interface reduce_scatter
+
+  interface send
+    !! Point-to-point send; pair with recv inside a group for exchanges.
+    !! Complex kinds are carried as 2*n reals; reductions are
+    !! intentionally NOT offered for complex.
+    module procedure send_r8_1, send_r8_2, send_r8_3
+    module procedure send_r4_1, send_r4_2, send_r4_3
+    module procedure send_i4_1, send_i4_2, send_i4_3
+    module procedure send_i8_1, send_i8_2, send_i8_3
+    module procedure send_c8_1, send_c8_2, send_c8_3
+    module procedure send_c4_1, send_c4_2, send_c4_3
+  end interface send
+
+  interface recv
+    !! Point-to-point receive.
+    module procedure recv_r8_1, recv_r8_2, recv_r8_3
+    module procedure recv_r4_1, recv_r4_2, recv_r4_3
+    module procedure recv_i4_1, recv_i4_2, recv_i4_3
+    module procedure recv_i8_1, recv_i8_2, recv_i8_3
+    module procedure recv_c8_1, recv_c8_2, recv_c8_3
+    module procedure recv_c4_1, recv_c4_2, recv_c4_3
+  end interface recv
+
+contains
+
+  logical function count_ok(n8, what, where, rank, stat, errmsg)
+    !! Per-buffer count guard: .true. when a buffer of n8 elements
+    !! (int64, possibly a derived count) fits NCCL's default-integer count;
+    !! otherwise reports EDC_ECOUNT through edc_fail() and returns .false.
+    !! Rank-local by design: the refusing rank's peers are not informed.
+    integer(int64), intent(in)            :: n8
+    character(*),   intent(in)            :: what, where
+    integer,        intent(in)            :: rank
+    integer,        intent(out), optional :: stat
+    character(*),   intent(out), optional :: errmsg
+    character(24) :: nbuf
+    count_ok = n8 <= int(huge(0), int64)
+    if (count_ok) return
+    write(nbuf, '(i0)') n8
+    call edc_fail(EDC_ECOUNT, where, what//' holds '//trim(nbuf)// &
+                  ' elements - exceeds the 2**31-1 per-buffer limit (split the transfer; int64 counts are a 1.x item)', &
+                  rank, stat, errmsg)
+  end function count_ok
+
+  subroutine begin_group(stat, errmsg)
+    !! Open an NCCL group: collectives issued until end_group() are fused
+    !! into one launch (required when one thread drives multiple ranks).
+    integer,      intent(out), optional :: stat
+    character(*), intent(out), optional :: errmsg
+    type(ncclResult) :: rc
+    call group_note_begin()
+    rc = ncclGroupStart()
+    call check(rc, 'begin_group', -1, stat, errmsg)
+  end subroutine begin_group
+
+  subroutine end_group(stat, errmsg)
+    !! Close the current NCCL group and issue its operations. In debug
+    !! builds, end_group() with no open group is a hard error.  The host-MPI
+    !! batch (if any) is issued when the OUTERMOST group closes.
+    integer,      intent(out), optional :: stat
+    character(*), intent(out), optional :: errmsg
+    type(ncclResult) :: rc
+    call group_note_end()
+    rc = ncclGroupEnd()
+    call check(rc, 'end_group', -1, stat, errmsg)
+    if (rc /= ncclSuccess) return
+    if (group_depth == 0 .and. ht_nops > 0) call ht_flush(stat, errmsg)
+  end subroutine end_group
+
+  ! ================= the host-MPI transport's staging =================
+
+  subroutine ht_post(comm, rank, dir, peer, ekind, n, esz, dp, strm, where, stat, errmsg)
+    !! Post one send (dir = HT_SEND) or receive (HT_RECV) of n elements of
+    !! esz bytes at device address dp over the host-MPI transport: inside a
+    !! group it joins the batch (sends stage their payload now, after the
+    !! producing stream has drained); outside a group it is issued at once.
+    type(communicator), intent(in)    :: comm
+    integer,            intent(in)    :: rank, dir, peer, ekind, n, esz
+    type(c_devptr),     intent(in)    :: dp
+    integer(cuda_stream_kind), intent(in) :: strm
+    character(*),       intent(in)    :: where
+    integer,      intent(out), optional :: stat
+    character(*), intent(out), optional :: errmsg
+    type(ht_op_t), allocatable :: grown(:)
+    integer :: istat, k, st
+    integer(int64) :: nbytes
+    character(256) :: em
+    if (present(stat)) stat = 0
+    if (present(errmsg)) errmsg = ''
+    if (n <= 0) return
+    nbytes = int(n, int64) * int(esz, int64)
+    if (.not. allocated(ht_ops)) allocate(ht_ops(16))
+    if (ht_nops == size(ht_ops)) then
+      allocate(grown(2 * size(ht_ops)))
+      grown(1:ht_nops) = ht_ops(1:ht_nops)
+      call move_alloc(grown, ht_ops)
+    end if
+    k = ht_nops + 1
+    ht_ops(k)%ht     = comm%host_transport()
+    ht_ops(k)%dir    = dir
+    ht_ops(k)%peer   = peer
+    ht_ops(k)%ekind  = ekind
+    ht_ops(k)%count  = n
+    ht_ops(k)%nbytes = nbytes
+    ht_ops(k)%dp     = dp
+    allocate(ht_ops(k)%stash(nbytes))
+    if (dir == HT_SEND) then
+      ! the payload as the producing stream leaves it
+      istat = cudaStreamSynchronize(strm)
+      if (istat == cudaSuccess) istat = cudaMemcpy(c_loc(ht_ops(k)%stash), dp, nbytes, cudaMemcpyDeviceToHost)
+      call check_cuda(istat, where//'/host-MPI stage (D2H)', rank, stat, errmsg)
+      if (istat /= cudaSuccess) then
+        deallocate(ht_ops(k)%stash)
+        return
+      end if
+    end if
+    ht_nops = k
+    if (group_depth == 0) then
+      call ht_flush(st, em)
+      if (st /= 0) call edc_fail(EDC_EHOSTMPI, where, trim(em), rank, stat, errmsg)
+    end if
+  end subroutine ht_post
+
+  subroutine ht_flush(stat, errmsg)
+    !! Issue the batch: every send and receive as one deadlock-free MPI
+    !! batch through the backend, then land the receives on their devices.
+    !! Synchronous by design (a test transport).
+    integer,      intent(out), optional :: stat
+    character(*), intent(out), optional :: errmsg
+    integer :: n, i, st, istat
+    integer, allocatable :: cv(:), dr(:), pe(:), ek(:), ct(:)
+    type(c_ptr), allocatable :: bp(:)
+    character(256) :: em
+    if (present(stat)) stat = 0
+    if (present(errmsg)) errmsg = ''
+    n = ht_nops
+    if (n == 0) return
+    allocate(cv(n), dr(n), pe(n), ek(n), ct(n), bp(n))
+    do i = 1, n
+      cv(i) = ht_ops(i)%ht%commval
+      dr(i) = ht_ops(i)%dir
+      pe(i) = ht_ops(i)%peer
+      ek(i) = ht_ops(i)%ekind
+      ct(i) = ht_ops(i)%count
+      bp(i) = c_loc(ht_ops(i)%stash)
+    end do
+    st = 0
+    em = ''
+    if (associated(ht_ops(1)%ht%p2p)) then
+      call ht_ops(1)%ht%p2p(n, cv, dr, pe, ek, ct, bp, st, em)
+    else
+      st = 1
+      em = 'no host-MPI backend installed on this communicator'
+    end if
+    if (st == 0) then
+      do i = 1, n
+        if (ht_ops(i)%dir /= HT_RECV) cycle
+        istat = cudaMemcpy(ht_ops(i)%dp, c_loc(ht_ops(i)%stash), ht_ops(i)%nbytes, cudaMemcpyHostToDevice)
+        if (istat /= cudaSuccess) then
+          st = istat
+          em = 'host-MPI stage (H2D): '//trim(cudaGetErrorString(istat))
+          exit
+        end if
+      end do
+    end if
+    do i = 1, n
+      if (allocated(ht_ops(i)%stash)) deallocate(ht_ops(i)%stash)
+    end do
+    ht_nops = 0
+    if (st /= 0) call edc_fail(EDC_EHOSTMPI, 'end_group', trim(em), -1, stat, errmsg)
+  end subroutine ht_flush
+
+  logical function ht_coll_run(comm, rank, what, ekind, opid, root, hs, hr, count, where, stat, errmsg)
+    !! One collective through the host-MPI backend over host buffers;
+    !! .false. (with stat set) on a backend error.
+    type(communicator), intent(in)    :: comm
+    integer,            intent(in)    :: rank, what, ekind, opid, root, count
+    type(c_ptr),        intent(in)    :: hs, hr
+    character(*),       intent(in)    :: where
+    integer,      intent(out), optional :: stat
+    character(*), intent(out), optional :: errmsg
+    type(host_transport_t) :: ht
+    integer :: st
+    character(256) :: em
+    ht = comm%host_transport()
+    ht_coll_run = .false.
+    if (.not. associated(ht%coll)) then
+      call edc_fail(EDC_EHOSTMPI, where, 'no host-MPI backend installed on this communicator', rank, stat, errmsg)
+      return
+    end if
+    call ht%coll(ht%commval, what, ekind, opid, root, hs, hr, count, st, em)
+    if (st /= 0) then
+      call edc_fail(EDC_EHOSTMPI, where, trim(em), rank, stat, errmsg)
+      return
+    end if
+    if (present(stat)) stat = 0
+    if (present(errmsg)) errmsg = ''
+    ht_coll_run = .true.
+  end function ht_coll_run
+
+  subroutine sync(comm, rank, stat, errmsg)
+    !! Synchronize one rank's stream (or every rank's when rank is absent).
+    type(communicator), intent(in)            :: comm
+    integer,            intent(in),  optional :: rank
+    integer,            intent(out), optional :: stat
+    character(*),       intent(out), optional :: errmsg
+    integer :: r, r0, r1, istat
+    if (present(rank)) then
+      r0 = rank; r1 = rank
+    else if (comm%my_rank() >= 0) then
+      ! MPI mode: this process owns exactly one rank.
+      r0 = comm%my_rank(); r1 = r0
+    else
+      r0 = 0; r1 = comm%nranks() - 1
+    end if
+    do r = r0, r1
+      istat = cudaSetDevice(comm%device(r))
+      if (istat == cudaSuccess) istat = cudaStreamSynchronize(comm%stream(r))
+      call check_cuda(istat, 'sync', r, stat, errmsg)
+      if (istat /= cudaSuccess) return
+    end do
+  end subroutine sync
+
+! ====================== real64 ======================
+#define EDC_T real(real64)
+#define EDC_DT ncclFloat64
+#define EDC_HTK HT_KIND_R8
+#define EDC_ESZ 8
+#define EDC_C_ALLREDUCE allreduce_core_r8
+#define EDC_C_ALLREDUCE_IP allreduce_inplace_core_r8
+#define EDC_C_BROADCAST broadcast_core_r8
+#define EDC_C_REDUCE reduce_core_r8
+#define EDC_C_ALLGATHER allgather_core_r8
+#define EDC_C_REDUCE_SCATTER reduce_scatter_core_r8
+#define EDC_C_SEND send_core_r8
+#define EDC_C_RECV recv_core_r8
+#include "edc_collectives_cores.inc"
+
+#define EDC_SHAPE (:)
+#define EDC_ALLREDUCE allreduce_r8_1
+#define EDC_ALLREDUCE_IP allreduce_inplace_r8_1
+#define EDC_BROADCAST broadcast_r8_1
+#define EDC_REDUCE reduce_r8_1
+#define EDC_ALLGATHER allgather_r8_1
+#define EDC_REDUCE_SCATTER reduce_scatter_r8_1
+#define EDC_SEND send_r8_1
+#define EDC_RECV recv_r8_1
+#include "edc_collectives_ranks.inc"
+#undef EDC_SHAPE
+#undef EDC_ALLREDUCE
+#undef EDC_ALLREDUCE_IP
+#undef EDC_BROADCAST
+#undef EDC_REDUCE
+#undef EDC_ALLGATHER
+#undef EDC_REDUCE_SCATTER
+#undef EDC_SEND
+#undef EDC_RECV
+
+#define EDC_SHAPE (:,:)
+#define EDC_ALLREDUCE allreduce_r8_2
+#define EDC_ALLREDUCE_IP allreduce_inplace_r8_2
+#define EDC_BROADCAST broadcast_r8_2
+#define EDC_REDUCE reduce_r8_2
+#define EDC_ALLGATHER allgather_r8_2
+#define EDC_REDUCE_SCATTER reduce_scatter_r8_2
+#define EDC_SEND send_r8_2
+#define EDC_RECV recv_r8_2
+#include "edc_collectives_ranks.inc"
+#undef EDC_SHAPE
+#undef EDC_ALLREDUCE
+#undef EDC_ALLREDUCE_IP
+#undef EDC_BROADCAST
+#undef EDC_REDUCE
+#undef EDC_ALLGATHER
+#undef EDC_REDUCE_SCATTER
+#undef EDC_SEND
+#undef EDC_RECV
+
+#define EDC_SHAPE (:,:,:)
+#define EDC_ALLREDUCE allreduce_r8_3
+#define EDC_ALLREDUCE_IP allreduce_inplace_r8_3
+#define EDC_BROADCAST broadcast_r8_3
+#define EDC_REDUCE reduce_r8_3
+#define EDC_ALLGATHER allgather_r8_3
+#define EDC_REDUCE_SCATTER reduce_scatter_r8_3
+#define EDC_SEND send_r8_3
+#define EDC_RECV recv_r8_3
+#include "edc_collectives_ranks.inc"
+#undef EDC_SHAPE
+#undef EDC_ALLREDUCE
+#undef EDC_ALLREDUCE_IP
+#undef EDC_BROADCAST
+#undef EDC_REDUCE
+#undef EDC_ALLGATHER
+#undef EDC_REDUCE_SCATTER
+#undef EDC_SEND
+#undef EDC_RECV
+
+#undef EDC_T
+#undef EDC_DT
+#undef EDC_HTK
+#undef EDC_ESZ
+#undef EDC_C_ALLREDUCE
+#undef EDC_C_ALLREDUCE_IP
+#undef EDC_C_BROADCAST
+#undef EDC_C_REDUCE
+#undef EDC_C_ALLGATHER
+#undef EDC_C_REDUCE_SCATTER
+#undef EDC_C_SEND
+#undef EDC_C_RECV
+
+! ====================== real32 ======================
+#define EDC_T real(real32)
+#define EDC_DT ncclFloat32
+#define EDC_HTK HT_KIND_R4
+#define EDC_ESZ 4
+#define EDC_C_ALLREDUCE allreduce_core_r4
+#define EDC_C_ALLREDUCE_IP allreduce_inplace_core_r4
+#define EDC_C_BROADCAST broadcast_core_r4
+#define EDC_C_REDUCE reduce_core_r4
+#define EDC_C_ALLGATHER allgather_core_r4
+#define EDC_C_REDUCE_SCATTER reduce_scatter_core_r4
+#define EDC_C_SEND send_core_r4
+#define EDC_C_RECV recv_core_r4
+#include "edc_collectives_cores.inc"
+
+#define EDC_SHAPE (:)
+#define EDC_ALLREDUCE allreduce_r4_1
+#define EDC_ALLREDUCE_IP allreduce_inplace_r4_1
+#define EDC_BROADCAST broadcast_r4_1
+#define EDC_REDUCE reduce_r4_1
+#define EDC_ALLGATHER allgather_r4_1
+#define EDC_REDUCE_SCATTER reduce_scatter_r4_1
+#define EDC_SEND send_r4_1
+#define EDC_RECV recv_r4_1
+#include "edc_collectives_ranks.inc"
+#undef EDC_SHAPE
+#undef EDC_ALLREDUCE
+#undef EDC_ALLREDUCE_IP
+#undef EDC_BROADCAST
+#undef EDC_REDUCE
+#undef EDC_ALLGATHER
+#undef EDC_REDUCE_SCATTER
+#undef EDC_SEND
+#undef EDC_RECV
+
+#define EDC_SHAPE (:,:)
+#define EDC_ALLREDUCE allreduce_r4_2
+#define EDC_ALLREDUCE_IP allreduce_inplace_r4_2
+#define EDC_BROADCAST broadcast_r4_2
+#define EDC_REDUCE reduce_r4_2
+#define EDC_ALLGATHER allgather_r4_2
+#define EDC_REDUCE_SCATTER reduce_scatter_r4_2
+#define EDC_SEND send_r4_2
+#define EDC_RECV recv_r4_2
+#include "edc_collectives_ranks.inc"
+#undef EDC_SHAPE
+#undef EDC_ALLREDUCE
+#undef EDC_ALLREDUCE_IP
+#undef EDC_BROADCAST
+#undef EDC_REDUCE
+#undef EDC_ALLGATHER
+#undef EDC_REDUCE_SCATTER
+#undef EDC_SEND
+#undef EDC_RECV
+
+#define EDC_SHAPE (:,:,:)
+#define EDC_ALLREDUCE allreduce_r4_3
+#define EDC_ALLREDUCE_IP allreduce_inplace_r4_3
+#define EDC_BROADCAST broadcast_r4_3
+#define EDC_REDUCE reduce_r4_3
+#define EDC_ALLGATHER allgather_r4_3
+#define EDC_REDUCE_SCATTER reduce_scatter_r4_3
+#define EDC_SEND send_r4_3
+#define EDC_RECV recv_r4_3
+#include "edc_collectives_ranks.inc"
+#undef EDC_SHAPE
+#undef EDC_ALLREDUCE
+#undef EDC_ALLREDUCE_IP
+#undef EDC_BROADCAST
+#undef EDC_REDUCE
+#undef EDC_ALLGATHER
+#undef EDC_REDUCE_SCATTER
+#undef EDC_SEND
+#undef EDC_RECV
+
+#undef EDC_T
+#undef EDC_DT
+#undef EDC_HTK
+#undef EDC_ESZ
+#undef EDC_C_ALLREDUCE
+#undef EDC_C_ALLREDUCE_IP
+#undef EDC_C_BROADCAST
+#undef EDC_C_REDUCE
+#undef EDC_C_ALLGATHER
+#undef EDC_C_REDUCE_SCATTER
+#undef EDC_C_SEND
+#undef EDC_C_RECV
+
+! ====================== int32 ======================
+#define EDC_T integer(int32)
+#define EDC_DT ncclInt32
+#define EDC_HTK HT_KIND_I4
+#define EDC_ESZ 4
+#define EDC_C_ALLREDUCE allreduce_core_i4
+#define EDC_C_ALLREDUCE_IP allreduce_inplace_core_i4
+#define EDC_C_BROADCAST broadcast_core_i4
+#define EDC_C_REDUCE reduce_core_i4
+#define EDC_C_ALLGATHER allgather_core_i4
+#define EDC_C_REDUCE_SCATTER reduce_scatter_core_i4
+#define EDC_C_SEND send_core_i4
+#define EDC_C_RECV recv_core_i4
+#include "edc_collectives_cores.inc"
+
+#define EDC_SHAPE (:)
+#define EDC_ALLREDUCE allreduce_i4_1
+#define EDC_ALLREDUCE_IP allreduce_inplace_i4_1
+#define EDC_BROADCAST broadcast_i4_1
+#define EDC_REDUCE reduce_i4_1
+#define EDC_ALLGATHER allgather_i4_1
+#define EDC_REDUCE_SCATTER reduce_scatter_i4_1
+#define EDC_SEND send_i4_1
+#define EDC_RECV recv_i4_1
+#include "edc_collectives_ranks.inc"
+#undef EDC_SHAPE
+#undef EDC_ALLREDUCE
+#undef EDC_ALLREDUCE_IP
+#undef EDC_BROADCAST
+#undef EDC_REDUCE
+#undef EDC_ALLGATHER
+#undef EDC_REDUCE_SCATTER
+#undef EDC_SEND
+#undef EDC_RECV
+
+#define EDC_SHAPE (:,:)
+#define EDC_ALLREDUCE allreduce_i4_2
+#define EDC_ALLREDUCE_IP allreduce_inplace_i4_2
+#define EDC_BROADCAST broadcast_i4_2
+#define EDC_REDUCE reduce_i4_2
+#define EDC_ALLGATHER allgather_i4_2
+#define EDC_REDUCE_SCATTER reduce_scatter_i4_2
+#define EDC_SEND send_i4_2
+#define EDC_RECV recv_i4_2
+#include "edc_collectives_ranks.inc"
+#undef EDC_SHAPE
+#undef EDC_ALLREDUCE
+#undef EDC_ALLREDUCE_IP
+#undef EDC_BROADCAST
+#undef EDC_REDUCE
+#undef EDC_ALLGATHER
+#undef EDC_REDUCE_SCATTER
+#undef EDC_SEND
+#undef EDC_RECV
+
+#define EDC_SHAPE (:,:,:)
+#define EDC_ALLREDUCE allreduce_i4_3
+#define EDC_ALLREDUCE_IP allreduce_inplace_i4_3
+#define EDC_BROADCAST broadcast_i4_3
+#define EDC_REDUCE reduce_i4_3
+#define EDC_ALLGATHER allgather_i4_3
+#define EDC_REDUCE_SCATTER reduce_scatter_i4_3
+#define EDC_SEND send_i4_3
+#define EDC_RECV recv_i4_3
+#include "edc_collectives_ranks.inc"
+#undef EDC_SHAPE
+#undef EDC_ALLREDUCE
+#undef EDC_ALLREDUCE_IP
+#undef EDC_BROADCAST
+#undef EDC_REDUCE
+#undef EDC_ALLGATHER
+#undef EDC_REDUCE_SCATTER
+#undef EDC_SEND
+#undef EDC_RECV
+
+#undef EDC_T
+#undef EDC_DT
+#undef EDC_HTK
+#undef EDC_ESZ
+#undef EDC_C_ALLREDUCE
+#undef EDC_C_ALLREDUCE_IP
+#undef EDC_C_BROADCAST
+#undef EDC_C_REDUCE
+#undef EDC_C_ALLGATHER
+#undef EDC_C_REDUCE_SCATTER
+#undef EDC_C_SEND
+#undef EDC_C_RECV
+
+! ====================== int64 ======================
+#define EDC_T integer(int64)
+#define EDC_DT ncclInt64
+#define EDC_HTK HT_KIND_I8
+#define EDC_ESZ 8
+#define EDC_C_ALLREDUCE allreduce_core_i8
+#define EDC_C_ALLREDUCE_IP allreduce_inplace_core_i8
+#define EDC_C_BROADCAST broadcast_core_i8
+#define EDC_C_REDUCE reduce_core_i8
+#define EDC_C_ALLGATHER allgather_core_i8
+#define EDC_C_REDUCE_SCATTER reduce_scatter_core_i8
+#define EDC_C_SEND send_core_i8
+#define EDC_C_RECV recv_core_i8
+#include "edc_collectives_cores.inc"
+
+#define EDC_SHAPE (:)
+#define EDC_ALLREDUCE allreduce_i8_1
+#define EDC_ALLREDUCE_IP allreduce_inplace_i8_1
+#define EDC_BROADCAST broadcast_i8_1
+#define EDC_REDUCE reduce_i8_1
+#define EDC_ALLGATHER allgather_i8_1
+#define EDC_REDUCE_SCATTER reduce_scatter_i8_1
+#define EDC_SEND send_i8_1
+#define EDC_RECV recv_i8_1
+#include "edc_collectives_ranks.inc"
+#undef EDC_SHAPE
+#undef EDC_ALLREDUCE
+#undef EDC_ALLREDUCE_IP
+#undef EDC_BROADCAST
+#undef EDC_REDUCE
+#undef EDC_ALLGATHER
+#undef EDC_REDUCE_SCATTER
+#undef EDC_SEND
+#undef EDC_RECV
+
+#define EDC_SHAPE (:,:)
+#define EDC_ALLREDUCE allreduce_i8_2
+#define EDC_ALLREDUCE_IP allreduce_inplace_i8_2
+#define EDC_BROADCAST broadcast_i8_2
+#define EDC_REDUCE reduce_i8_2
+#define EDC_ALLGATHER allgather_i8_2
+#define EDC_REDUCE_SCATTER reduce_scatter_i8_2
+#define EDC_SEND send_i8_2
+#define EDC_RECV recv_i8_2
+#include "edc_collectives_ranks.inc"
+#undef EDC_SHAPE
+#undef EDC_ALLREDUCE
+#undef EDC_ALLREDUCE_IP
+#undef EDC_BROADCAST
+#undef EDC_REDUCE
+#undef EDC_ALLGATHER
+#undef EDC_REDUCE_SCATTER
+#undef EDC_SEND
+#undef EDC_RECV
+
+#define EDC_SHAPE (:,:,:)
+#define EDC_ALLREDUCE allreduce_i8_3
+#define EDC_ALLREDUCE_IP allreduce_inplace_i8_3
+#define EDC_BROADCAST broadcast_i8_3
+#define EDC_REDUCE reduce_i8_3
+#define EDC_ALLGATHER allgather_i8_3
+#define EDC_REDUCE_SCATTER reduce_scatter_i8_3
+#define EDC_SEND send_i8_3
+#define EDC_RECV recv_i8_3
+#include "edc_collectives_ranks.inc"
+#undef EDC_SHAPE
+#undef EDC_ALLREDUCE
+#undef EDC_ALLREDUCE_IP
+#undef EDC_BROADCAST
+#undef EDC_REDUCE
+#undef EDC_ALLGATHER
+#undef EDC_REDUCE_SCATTER
+#undef EDC_SEND
+#undef EDC_RECV
+
+#undef EDC_T
+#undef EDC_DT
+#undef EDC_HTK
+#undef EDC_ESZ
+#undef EDC_C_ALLREDUCE
+#undef EDC_C_ALLREDUCE_IP
+#undef EDC_C_BROADCAST
+#undef EDC_C_REDUCE
+#undef EDC_C_ALLGATHER
+#undef EDC_C_REDUCE_SCATTER
+#undef EDC_C_SEND
+#undef EDC_C_RECV
+
+! ============ complex(real64) (c8) — send/recv only ============
+! Carried as 2*n real(real64) through ncclFloat64; the cores
+! reinterpret the complex dummy as a real device pointer via c_devloc.
+#define EDC_T complex(real64)
+#define EDC_RT real(real64)
+#define EDC_DT ncclFloat64
+#define EDC_HTK HT_KIND_R8
+#define EDC_ESZ 8
+#define EDC_C_SEND send_core_c8
+#define EDC_C_RECV recv_core_c8
+#include "edc_collectives_complex_cores.inc"
+
+#define EDC_SHAPE (:)
+#define EDC_SEND send_c8_1
+#define EDC_RECV recv_c8_1
+#include "edc_collectives_complex_ranks.inc"
+#undef EDC_SHAPE
+#undef EDC_SEND
+#undef EDC_RECV
+
+#define EDC_SHAPE (:,:)
+#define EDC_SEND send_c8_2
+#define EDC_RECV recv_c8_2
+#include "edc_collectives_complex_ranks.inc"
+#undef EDC_SHAPE
+#undef EDC_SEND
+#undef EDC_RECV
+
+#define EDC_SHAPE (:,:,:)
+#define EDC_SEND send_c8_3
+#define EDC_RECV recv_c8_3
+#include "edc_collectives_complex_ranks.inc"
+#undef EDC_SHAPE
+#undef EDC_SEND
+#undef EDC_RECV
+
+#undef EDC_T
+#undef EDC_RT
+#undef EDC_DT
+#undef EDC_HTK
+#undef EDC_ESZ
+#undef EDC_C_SEND
+#undef EDC_C_RECV
+
+! ============ complex(real32) (c4) — send/recv only ============
+#define EDC_T complex(real32)
+#define EDC_RT real(real32)
+#define EDC_DT ncclFloat32
+#define EDC_HTK HT_KIND_R4
+#define EDC_ESZ 4
+#define EDC_C_SEND send_core_c4
+#define EDC_C_RECV recv_core_c4
+#include "edc_collectives_complex_cores.inc"
+
+#define EDC_SHAPE (:)
+#define EDC_SEND send_c4_1
+#define EDC_RECV recv_c4_1
+#include "edc_collectives_complex_ranks.inc"
+#undef EDC_SHAPE
+#undef EDC_SEND
+#undef EDC_RECV
+
+#define EDC_SHAPE (:,:)
+#define EDC_SEND send_c4_2
+#define EDC_RECV recv_c4_2
+#include "edc_collectives_complex_ranks.inc"
+#undef EDC_SHAPE
+#undef EDC_SEND
+#undef EDC_RECV
+
+#define EDC_SHAPE (:,:,:)
+#define EDC_SEND send_c4_3
+#define EDC_RECV recv_c4_3
+#include "edc_collectives_complex_ranks.inc"
+#undef EDC_SHAPE
+#undef EDC_SEND
+#undef EDC_RECV
+
+#undef EDC_T
+#undef EDC_RT
+#undef EDC_DT
+#undef EDC_HTK
+#undef EDC_ESZ
+#undef EDC_C_SEND
+#undef EDC_C_RECV
+
+end module edc_collectives

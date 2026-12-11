@@ -1,0 +1,643 @@
+module edc_halo_integrity
+  !! In-band message integrity for the halo layer (1.1, additive).
+  !!
+  !! NCCL carries no payload checksum, and a transport that passed the
+  !! init-time correctness probe can still corrupt at run time
+  !! ("topology OK is necessary but not sufficient").  So the sender
+  !! computes a 64-bit position-weighted sum (independent of summation order) of the message's int32 words
+  !! and appends it as a two-word TRAILER inside the same message (no extra
+  !! message, no extra collective); the receiver recomputes the hash and
+  !! compares BEFORE anything is unpacked.  A mismatch is EDC_HALO_EDIGEST
+  !! on the receiving rank, and the payload is never handed on.
+  !!
+  !! The hash is sum over words of bits(x_i) * mix(i) in wrapping int64:
+  !! integer addition is associative and commutative under wraparound, so
+  !! the value does not depend on the launch configuration that computed
+  !! it, which is what lets a receiver on a different GPU reproduce the
+  !! sender's digest exactly.  The digest is SEEDED with the (symmetric) pair
+  !! tag of (sender, receiver), identical at both ends and different for
+  !! every other pair, so a payload that arrives from the WRONG peer (a
+  !! posting-order mis-pairing, the silent NCCL failure mode) fails too.
+  !!
+  !! Everything here works on int32 WORDS of a device buffer through a
+  !! 0-based word offset, so one set of kernels serves every halo kind
+  !! (the callers build an integer(4) view of their typed workspace) and
+  !! the caller-packed columns of exchange_buffers.  Host-side logic that
+  !! must be identical on every rank (the cadence phase, the peer posting
+  !! order, the pair tag) is pure and is pinned by the host-only test t80.
+  !!
+  !! WHERE THE VERDICT IS TAKEN.  HALO_VERDICT_HOST: the receiver reads its
+  !! verdicts back after the group closes -- the calling thread synchronises
+  !! with the stream on every verified call and the refusal is the call's
+  !! stat.  HALO_VERDICT_DEVICE: the verdict stays on the device.  The
+  !! unpack kernels read it there and skip a refused face, the refusal is
+  !! recorded in a sticky per-decomposition latch, and the call returns
+  !! without waiting for the stream; the application collects the latch at
+  !! its own synchronisation points (decomp_integrity_check).
+  !!
+  !! THE TAINT MARK.  A rank that has refused a face still posts every
+  !! remaining pass of the call (a rank that stopped would leave its
+  !! neighbours waiting for messages it never sends), but the faces it
+  !! relays after the refusal may carry stale edges.  Their trailers are
+  !! XORed with DIG_TAINT, so the receiver refuses them too and can tell a
+  !! relayed refusal (verdict 2) from a corrupted message (verdict 1).
+  !!
+  !! Internal to the halo layer; the umbrella re-exports the constants and
+  !! the decomp-level entry points from edc_halo, not this module.
+  use, intrinsic :: iso_fortran_env, only: int32, int64
+  use cudafor
+  use edc_kinds, only: check_cuda
+  implicit none
+  private
+
+  public :: HALO_INTEGRITY_OFF, HALO_INTEGRITY_EVERY, HALO_TRAILER_WORDS, HALO_MAX_PAIRS
+  public :: HALO_VERDICT_HOST, HALO_VERDICT_DEVICE
+  public :: HALO_LATCH_WORDS, LAT_TAINT, LAT_COUNT, LAT_KIND, LAT_SLOT, LAT_PEER, LAT_CALL
+  public :: DIG_TAINT_NO, DIG_TAINT_YES, DIG_TAINT_LATCH
+  public :: dig_seal, dig_verify, DIG_FUSE_MAX
+  public :: dig_reset, dig_hash, dig_trailer_write, dig_trailer_check, dig_flip_bit
+  public :: dig_fill_pattern, dig_read_acc
+  public :: pair_tag, cadence_step, buf_peer_order, trailer_elems
+
+  !> Integrity cadence values (decomp_set_integrity / the integrity= keyword):
+  !> OFF = no trailer, no message-length change (the 1.0 wire format);
+  !> EVERY = verify every message; any n >= 2 = verify one CALL in n (a
+  !> per-decomp phase counter advances once per call in SPMD program order,
+  !> so every rank makes the same choice on the same call -- which it MUST,
+  !> or one end would append a trailer the other does not expect).
+  integer, parameter :: HALO_INTEGRITY_OFF   = 0
+  integer, parameter :: HALO_INTEGRITY_EVERY = 1
+  !> Headroom a caller-packed exchange_buffers column must leave for the
+  !> trailer: size the column nw + HALO_TRAILER_WORDS, at EVERY cadence,
+  !> so turning the cadence up can never turn into an overrun later.
+  integer, parameter :: HALO_TRAILER_WORDS   = 2
+  !> Cap on npair for exchange_buffers (a neighbour exchange names at most
+  !> the 26-neighbour set; raise deliberately, never silently).
+  integer, parameter :: HALO_MAX_PAIRS       = 64
+
+  !> Where a verified exchange takes its verdict (decomp_set_integrity /
+  !> the verdict= keyword): on the HOST, synchronising the calling thread
+  !> with the stream on every verified call (the 1.1 behaviour and the
+  !> default), or on the DEVICE, with no wait (module header).
+  integer, parameter :: HALO_VERDICT_HOST   = 0
+  integer, parameter :: HALO_VERDICT_DEVICE = 1
+
+  !> The per-decomposition device latch (int32 words).  LAT_TAINT is the
+  !> current call's taint flag (reset by the first pass of every verified
+  !> call); the others are STICKY until decomp_integrity_check collects
+  !> them: the number of messages refused under HALO_VERDICT_DEVICE and, for
+  !> the first of them, its verdict (1 corrupted / wrong peer, 2 taint
+  !> mark), receive slot, sending rank and exchange-call number.
+  integer, parameter :: HALO_LATCH_WORDS = 8
+  integer, parameter :: LAT_TAINT = 1, LAT_COUNT = 2, LAT_KIND = 3, LAT_SLOT = 4, &
+                        LAT_PEER  = 5, LAT_CALL  = 6
+
+  !> The taint argument of dig_trailer_write: no mark, mark (the host knows
+  !> this rank refused earlier in the call), or mark iff the device latch's
+  !> taint flag is set (HALO_VERDICT_DEVICE: only the device knows).
+  integer, parameter :: DIG_TAINT_NO = 0, DIG_TAINT_YES = 1, DIG_TAINT_LATCH = 2
+  !> XOR mask of a tainted trailer (0x5A5A5A5A5A5A5A5A).
+  integer(int64), parameter :: DIG_TAINT = 6510615555426900570_int64
+
+  integer, parameter :: DIG_NTHREADS = 128
+  !> A message of at most this many int32 words is hashed AND sealed (or hashed
+  !> AND checked) by ONE single-block kernel; a larger one by the multi-block
+  !> hash followed by the trailer kernel.  Halo faces and band columns are
+  !> small and frequent, and a kernel launch costs more than hashing one of
+  !> them, so the launch count per message is what the digest costs.  The
+  !> hash value does not depend on which path computed it.
+  integer(int64), parameter :: DIG_FUSE_MAX = 131072_int64
+  integer, parameter :: DIG_FUSE_NTHREADS = 1024
+
+contains
+
+  ! ======================= pure host logic (rank-uniform) =======================
+
+  pure function pair_tag(a, b) result(t)
+    !! The pair digest seed (symmetric in a, b): identical at both ends of a pair,
+    !! distinct for every other pair of ranks.
+    integer, intent(in) :: a, b
+    integer(int64) :: t
+    t = int(min(a, b), int64) * 1000003_int64 + int(max(a, b), int64) * 10007_int64 + 7919_int64
+  end function pair_tag
+
+  pure subroutine cadence_step(mode, phase, due)
+    !! The 1-in-n cadence.  mode <= 0: never (phase untouched); mode == 1:
+    !! always; mode >= 2: the phase advances once per call and the call is
+    !! verified when it reaches mode.  Pure so the host-only test can prove
+    !! it for any n -- the P=2 gates run at cadence 1 and could never see a
+    !! "reads as on but is off" cadence bug.
+    integer, intent(in)    :: mode
+    integer, intent(inout) :: phase
+    logical, intent(out)   :: due
+    due = .false.
+    if (mode <= 0) return
+    phase = phase + 1
+    if (phase >= mode) then
+      phase = 0
+      due = .true.
+    end if
+  end subroutine cadence_step
+
+  pure function trailer_elems(words_per_elem) result(te)
+    !! Elements of the message's own kind that hold the two trailer words:
+    !! 2 for 4-byte kinds, 1 for 8- and 16-byte kinds.
+    integer, intent(in) :: words_per_elem
+    integer :: te
+    te = (HALO_TRAILER_WORDS + words_per_elem - 1) / words_per_elem
+  end function trailer_elems
+
+  pure subroutine buf_peer_order(npair, peer_send, peer_recv, plist, nplist, sidx, ridx, &
+                                 dupsend, duprecv)
+    !! The posting order of exchange_buffers: the ASCENDING unique list of
+    !! live peers and, per peer, the send / recv slot naming it (0 = none).
+    !! The order is the protocol (NCCL has no tags): both ends of every pair
+    !! must derive it from the same rule.  `dupsend` / `duprecv` report two
+    !! live slots naming one peer -- a mis-pairing hazard the caller must
+    !! not create (two messages to one peer in one group are matched by
+    !! posting order alone).
+    integer, intent(in)  :: npair, peer_send(npair), peer_recv(npair)
+    integer, intent(out) :: plist(:), nplist, sidx(:), ridx(:)
+    logical, intent(out) :: dupsend, duprecv
+    integer :: i, k, p
+    nplist = 0
+    dupsend = .false.
+    duprecv = .false.
+    do i = 1, npair
+      call insert_peer(peer_send(i))
+      call insert_peer(peer_recv(i))
+    end do
+    do k = 1, nplist
+      p = plist(k)
+      sidx(k) = 0
+      ridx(k) = 0
+      do i = 1, npair
+        if (peer_send(i) == p) then
+          if (sidx(k) /= 0) dupsend = .true.
+          if (sidx(k) == 0) sidx(k) = i
+        end if
+        if (peer_recv(i) == p) then
+          if (ridx(k) /= 0) duprecv = .true.
+          if (ridx(k) == 0) ridx(k) = i
+        end if
+      end do
+    end do
+  contains
+    pure subroutine insert_peer(q)
+      integer, intent(in) :: q
+      integer :: j, pos
+      if (q < 0) return
+      do j = 1, nplist
+        if (plist(j) == q) return
+      end do
+      pos = nplist + 1
+      do j = 1, nplist
+        if (plist(j) > q) then
+          pos = j
+          exit
+        end if
+      end do
+      do j = nplist, pos, -1
+        plist(j+1) = plist(j)
+      end do
+      plist(pos) = q
+      nplist = nplist + 1
+    end subroutine insert_peer
+  end subroutine buf_peer_order
+
+  ! ============================== kernels ==============================
+
+  attributes(global) subroutine dig_reset_k(acc, bad, n, lat, untaint)
+    !! Zero the first n accumulators and verdicts; with untaint /= 0 (the
+    !! first pass of a call) also clear the latch's taint flag.
+    integer(int64), device :: acc(*)
+    integer(int32), device :: bad(*)
+    integer(int32), device :: lat(*)
+    integer, value :: n, untaint
+    integer :: t
+    t = (blockIdx%x - 1) * blockDim%x + threadIdx%x
+    if (t <= n) then
+      acc(t) = 0_int64
+      bad(t) = 0
+    end if
+    if (t == 1 .and. untaint /= 0) lat(LAT_TAINT) = 0
+  end subroutine dig_reset_k
+
+  attributes(global) subroutine dig_hash_k(buf, off, nw, acc, slot)
+    !! acc(slot) += sum_{t=1..nw} bits(buf(off+t)) * (t * 2654435761 + 1), wrapping int64.
+    integer(int32), device :: buf(*)
+    integer(int64), value  :: off, nw
+    integer(int64), device :: acc(*)
+    integer,        value  :: slot
+    integer(int64) :: t, v, old, gstride
+    t = int(blockIdx%x - 1, int64) * blockDim%x + threadIdx%x
+    gstride = int(gridDim%x, int64) * blockDim%x
+    do while (t <= nw)
+      v = int(buf(off + t), int64) * (t * 2654435761_int64 + 1_int64)
+      old = atomicadd(acc(slot), v)
+      t = t + gstride
+    end do
+  end subroutine dig_hash_k
+
+  attributes(global) subroutine dig_trailer_write_k(buf, off, nw, ntw, acc, slot, seed, taint, lat)
+    !! Append (acc(slot) + seed) as two CONTIGUOUS 32-bit halves right after
+    !! the payload (the full 64 bits; int(ibits(v,0,32)) narrows the low word
+    !! to the same bit pattern on write and check), zero any further trailer
+    !! words a wide kind carries, and reset the accumulator.  `taint`
+    !! (DIG_TAINT_*) XORs the taint mark into the trailer.
+    integer(int32), device :: buf(*)
+    integer(int64), value  :: off, nw, seed
+    integer,        value  :: ntw, slot, taint
+    integer(int64), device :: acc(*)
+    integer(int32), device :: lat(*)
+    integer(int64) :: v
+    integer :: k
+    if ((blockIdx%x - 1) * blockDim%x + threadIdx%x == 1) then
+      v = acc(slot) + seed
+      if (taint == DIG_TAINT_YES) then
+        v = ieor(v, DIG_TAINT)
+      else if (taint == DIG_TAINT_LATCH) then
+        if (lat(LAT_TAINT) /= 0) v = ieor(v, DIG_TAINT)
+      end if
+      buf(off + nw + 1) = int(ibits(v,  0, 32), int32)
+      buf(off + nw + 2) = int(ibits(v, 32, 32), int32)
+      do k = 3, ntw
+        buf(off + nw + k) = 0
+      end do
+      acc(slot) = 0_int64
+    end if
+  end subroutine dig_trailer_write_k
+
+  attributes(global) subroutine dig_trailer_check_k(buf, off, nw, acc, slot, bad, seed, &
+                                                    latch, lat, peer, callno)
+    !! Recompute-and-compare on the receiver.  bad(slot) is always written: 0
+    !! the trailer matches, 2 it is the sender's taint mark (the sender refused
+    !! a face earlier in the same call), 1 otherwise (corrupted in transit or
+    !! from the wrong peer).  With latch /= 0 (HALO_VERDICT_DEVICE) a refusal is also
+    !! recorded in the device latch: the taint flag of this call, the sticky
+    !! count, and the particulars of the first refusal since the last collect.
+    integer(int32), device :: buf(*)
+    integer(int64), value  :: off, nw, seed
+    integer,        value  :: slot, latch, peer, callno
+    integer(int64), device :: acc(*)
+    integer(int32), device :: bad(*)
+    integer(int32), device :: lat(*)
+    integer(int64) :: v, vt
+    integer :: k
+    if ((blockIdx%x - 1) * blockDim%x + threadIdx%x == 1) then
+      v = acc(slot) + seed
+      k = 0
+      if (buf(off + nw + 1) /= int(ibits(v,  0, 32), int32) .or. &
+          buf(off + nw + 2) /= int(ibits(v, 32, 32), int32)) then
+        vt = ieor(v, DIG_TAINT)
+        k = 1
+        if (buf(off + nw + 1) == int(ibits(vt,  0, 32), int32) .and. &
+            buf(off + nw + 2) == int(ibits(vt, 32, 32), int32)) k = 2
+        if (latch /= 0) then
+          lat(LAT_TAINT) = 1
+          lat(LAT_COUNT) = lat(LAT_COUNT) + 1
+          if (lat(LAT_KIND) == 0) then
+            lat(LAT_KIND) = k
+            lat(LAT_SLOT) = slot
+            lat(LAT_PEER) = peer
+            lat(LAT_CALL) = callno
+          end if
+        end if
+      end if
+      bad(slot) = k
+      acc(slot) = 0_int64
+    end if
+  end subroutine dig_trailer_check_k
+
+  attributes(global) subroutine dig_zero_k(acc, slot, lat, untaint)
+    !! Zero one accumulator (the multi-block path of dig_seal / dig_verify) and,
+    !! with untaint /= 0, the latch's taint flag.
+    integer(int64), device :: acc(*)
+    integer(int32), device :: lat(*)
+    integer, value :: slot, untaint
+    if ((blockIdx%x - 1) * blockDim%x + threadIdx%x == 1) then
+      acc(slot) = 0_int64
+      if (untaint /= 0) lat(LAT_TAINT) = 0
+    end if
+  end subroutine dig_zero_k
+
+  attributes(global) subroutine dig_seal_k(buf, off, nw, ntw, acc, slot, seed, taint, lat, untaint)
+    !! ONE BLOCK: zero the accumulator, hash the nw words into it (the same
+    !! position-weighted wrapping sum as dig_hash_k), then write the trailer as
+    !! dig_trailer_write_k does and reset the accumulator.
+    integer(int32), device :: buf(*)
+    integer(int64), value  :: off, nw, seed
+    integer,        value  :: ntw, slot, taint, untaint
+    integer(int64), device :: acc(*)
+    integer(int32), device :: lat(*)
+    integer(int64) :: t, v, part, old
+    integer :: k
+    if (threadIdx%x == 1) then
+      acc(slot) = 0_int64
+      if (untaint /= 0) lat(LAT_TAINT) = 0
+    end if
+    call syncthreads()
+    part = 0_int64
+    t = int(threadIdx%x, int64)
+    do while (t <= nw)
+      part = part + int(buf(off + t), int64) * (t * 2654435761_int64 + 1_int64)
+      t = t + blockDim%x
+    end do
+    old = atomicadd(acc(slot), part)
+    call syncthreads()
+    if (threadIdx%x == 1) then
+      v = acc(slot) + seed
+      if (taint == DIG_TAINT_YES) then
+        v = ieor(v, DIG_TAINT)
+      else if (taint == DIG_TAINT_LATCH) then
+        if (lat(LAT_TAINT) /= 0) v = ieor(v, DIG_TAINT)
+      end if
+      buf(off + nw + 1) = int(ibits(v,  0, 32), int32)
+      buf(off + nw + 2) = int(ibits(v, 32, 32), int32)
+      do k = 3, ntw
+        buf(off + nw + k) = 0
+      end do
+      acc(slot) = 0_int64
+    end if
+  end subroutine dig_seal_k
+
+  attributes(global) subroutine dig_verify_k(buf, off, nw, acc, slot, bad, seed, &
+                                             latch, lat, peer, callno, untaint)
+    !! ONE BLOCK: zero the accumulator, hash the nw received words into it, then
+    !! compare with the trailer and record the verdict exactly as
+    !! dig_trailer_check_k does.
+    integer(int32), device :: buf(*)
+    integer(int64), value  :: off, nw, seed
+    integer,        value  :: slot, latch, peer, callno, untaint
+    integer(int64), device :: acc(*)
+    integer(int32), device :: bad(*)
+    integer(int32), device :: lat(*)
+    integer(int64) :: t, v, vt, part, old
+    integer :: k
+    if (threadIdx%x == 1) then
+      acc(slot) = 0_int64
+      if (untaint /= 0) lat(LAT_TAINT) = 0
+    end if
+    call syncthreads()
+    part = 0_int64
+    t = int(threadIdx%x, int64)
+    do while (t <= nw)
+      part = part + int(buf(off + t), int64) * (t * 2654435761_int64 + 1_int64)
+      t = t + blockDim%x
+    end do
+    old = atomicadd(acc(slot), part)
+    call syncthreads()
+    if (threadIdx%x == 1) then
+      v = acc(slot) + seed
+      k = 0
+      if (buf(off + nw + 1) /= int(ibits(v,  0, 32), int32) .or. &
+          buf(off + nw + 2) /= int(ibits(v, 32, 32), int32)) then
+        vt = ieor(v, DIG_TAINT)
+        k = 1
+        if (buf(off + nw + 1) == int(ibits(vt,  0, 32), int32) .and. &
+            buf(off + nw + 2) == int(ibits(vt, 32, 32), int32)) k = 2
+        if (latch /= 0) then
+          lat(LAT_TAINT) = 1
+          lat(LAT_COUNT) = lat(LAT_COUNT) + 1
+          if (lat(LAT_KIND) == 0) then
+            lat(LAT_KIND) = k
+            lat(LAT_SLOT) = slot
+            lat(LAT_PEER) = peer
+            lat(LAT_CALL) = callno
+          end if
+        end if
+      end if
+      bad(slot) = k
+      acc(slot) = 0_int64
+    end if
+  end subroutine dig_verify_k
+
+  attributes(global) subroutine dig_flip_bit_k(buf, off, word, bit)
+    integer(int32), device :: buf(*)
+    integer(int64), value  :: off, word
+    integer,        value  :: bit
+    if ((blockIdx%x - 1) * blockDim%x + threadIdx%x == 1) then
+      buf(off + word) = ieor(buf(off + word), ishft(1, bit))
+    end if
+  end subroutine dig_flip_bit_k
+
+  attributes(global) subroutine dig_fill_pattern_k(buf, off, nw)
+    integer(int32), device :: buf(*)
+    integer(int64), value  :: off, nw
+    integer(int64) :: t, gstride
+    t = int(blockIdx%x - 1, int64) * blockDim%x + threadIdx%x
+    gstride = int(gridDim%x, int64) * blockDim%x
+    do while (t <= nw)
+      buf(off + t) = int(ibits(t * 2654435761_int64 + 12345_int64, 0, 31), int32)
+      t = t + gstride
+    end do
+  end subroutine dig_fill_pattern_k
+
+  ! ============================== launchers ==============================
+
+  pure function hash_blocks(nw) result(b)
+    integer(int64), intent(in) :: nw
+    integer :: b
+    b = int(max(1_int64, min((nw + DIG_NTHREADS - 1) / DIG_NTHREADS, 65535_int64)))
+  end function hash_blocks
+
+  subroutine dig_reset(acc, bad, n, lat, untaint, stream, stat, errmsg)
+    !! Zero the first n accumulators and verdicts (stream-ordered); `untaint`
+    !! also clears the latch's taint flag (the first pass of a call).
+    integer(int64), device, intent(inout) :: acc(*)
+    integer(int32), device, intent(inout) :: bad(*)
+    integer,                intent(in)    :: n
+    integer(int32), device, intent(inout) :: lat(*)
+    logical,                intent(in)    :: untaint
+    integer(cuda_stream_kind), intent(in) :: stream
+    integer,      intent(out), optional   :: stat
+    character(*), intent(out), optional   :: errmsg
+    integer :: istat
+    call dig_reset_k<<<(n + DIG_NTHREADS - 1) / DIG_NTHREADS, DIG_NTHREADS, 0, stream>>> &
+         (acc, bad, n, lat, merge(1, 0, untaint))
+    istat = cudaGetLastError()
+    call check_cuda(istat, 'halo integrity/reset launch', -1, stat, errmsg)
+  end subroutine dig_reset
+
+  subroutine dig_hash(buf, off, nw, acc, slot, stream, stat, errmsg)
+    !! Accumulate the hash of nw words at 0-based word offset `off` into acc(slot).
+    integer(int32), device, intent(in)    :: buf(*)
+    integer(int64),         intent(in)    :: off, nw
+    integer(int64), device, intent(inout) :: acc(*)
+    integer,                intent(in)    :: slot
+    integer(cuda_stream_kind), intent(in) :: stream
+    integer,      intent(out), optional   :: stat
+    character(*), intent(out), optional   :: errmsg
+    integer :: istat
+    if (nw <= 0) then
+      if (present(stat)) stat = 0
+      if (present(errmsg)) errmsg = ''
+      return
+    end if
+    call dig_hash_k<<<hash_blocks(nw), DIG_NTHREADS, 0, stream>>>(buf, off, nw, acc, slot)
+    istat = cudaGetLastError()
+    call check_cuda(istat, 'halo integrity/hash launch', -1, stat, errmsg)
+  end subroutine dig_hash
+
+  subroutine dig_trailer_write(buf, off, nw, ntw, acc, slot, seed, taint, lat, stream, stat, errmsg)
+    !! Write the ntw-word trailer after the nw payload words of the message at
+    !! `off`; `taint` is DIG_TAINT_NO, DIG_TAINT_YES or DIG_TAINT_LATCH.
+    integer(int32), device, intent(inout) :: buf(*)
+    integer(int64),         intent(in)    :: off, nw, seed
+    integer,                intent(in)    :: ntw, slot, taint
+    integer(int64), device, intent(inout) :: acc(*)
+    integer(int32), device, intent(in)    :: lat(*)
+    integer(cuda_stream_kind), intent(in) :: stream
+    integer,      intent(out), optional   :: stat
+    character(*), intent(out), optional   :: errmsg
+    integer :: istat
+    call dig_trailer_write_k<<<1, 32, 0, stream>>>(buf, off, nw, ntw, acc, slot, seed, taint, lat)
+    istat = cudaGetLastError()
+    call check_cuda(istat, 'halo integrity/trailer launch', -1, stat, errmsg)
+  end subroutine dig_trailer_write
+
+  subroutine dig_trailer_check(buf, off, nw, acc, slot, bad, seed, latch, lat, peer, callno, &
+                               stream, stat, errmsg)
+    !! Compare the trailer after the nw payload words at `off` with acc(slot) +
+    !! seed.  `latch`: also record a refusal in the device latch `lat`
+    !! (HALO_VERDICT_DEVICE), with the sending rank and the exchange-call number.
+    integer(int32), device, intent(in)    :: buf(*)
+    integer(int64),         intent(in)    :: off, nw, seed
+    integer,                intent(in)    :: slot, peer, callno
+    integer(int64), device, intent(inout) :: acc(*)
+    integer(int32), device, intent(inout) :: bad(*)
+    logical,                intent(in)    :: latch
+    integer(int32), device, intent(inout) :: lat(*)
+    integer(cuda_stream_kind), intent(in) :: stream
+    integer,      intent(out), optional   :: stat
+    character(*), intent(out), optional   :: errmsg
+    integer :: istat
+    call dig_trailer_check_k<<<1, 32, 0, stream>>>(buf, off, nw, acc, slot, bad, seed, &
+         merge(1, 0, latch), lat, peer, callno)
+    istat = cudaGetLastError()
+    call check_cuda(istat, 'halo integrity/check launch', -1, stat, errmsg)
+  end subroutine dig_trailer_check
+
+  pure function fuse_threads(nw) result(n)
+    !! Threads of the single-block kernels: a whole number of warps, enough for
+    !! one word per thread up to the block limit.
+    integer(int64), intent(in) :: nw
+    integer :: n
+    n = int(min(int(DIG_FUSE_NTHREADS, int64), max(32_int64, ((nw + 31_int64) / 32_int64) * 32_int64)))
+  end function fuse_threads
+
+  subroutine dig_seal(buf, off, nw, ntw, acc, slot, seed, taint, lat, untaint, stream, stat, errmsg)
+    !! The sender's digest of one message: hash the nw payload words at 0-based
+    !! word offset `off` and write the ntw-word trailer after them.  `taint` is
+    !! DIG_TAINT_NO / _YES / _LATCH; `untaint` clears the latch's taint flag
+    !! first (the first digest kernel of a call).  One kernel launch for a
+    !! message of at most DIG_FUSE_MAX words, three for a larger one.
+    integer(int32), device, intent(inout) :: buf(*)
+    integer(int64),         intent(in)    :: off, nw, seed
+    integer,                intent(in)    :: ntw, slot, taint
+    integer(int64), device, intent(inout) :: acc(*)
+    integer(int32), device, intent(inout) :: lat(*)
+    logical,                intent(in)    :: untaint
+    integer(cuda_stream_kind), intent(in) :: stream
+    integer,      intent(out), optional   :: stat
+    character(*), intent(out), optional   :: errmsg
+    integer :: istat
+    if (nw <= DIG_FUSE_MAX) then
+      call dig_seal_k<<<1, fuse_threads(nw), 0, stream>>>(buf, off, nw, ntw, acc, slot, seed, taint, lat, &
+                                                          merge(1, 0, untaint))
+      istat = cudaGetLastError()
+      call check_cuda(istat, 'halo integrity/seal launch', -1, stat, errmsg)
+      return
+    end if
+    call dig_zero_k<<<1, 32, 0, stream>>>(acc, slot, lat, merge(1, 0, untaint))
+    istat = cudaGetLastError()
+    call check_cuda(istat, 'halo integrity/zero launch', -1, stat, errmsg)
+    if (istat /= cudaSuccess) return
+    call dig_hash(buf, off, nw, acc, slot, stream, stat, errmsg)
+    if (present(stat)) then
+      if (stat /= 0) return
+    end if
+    call dig_trailer_write(buf, off, nw, ntw, acc, slot, seed, taint, lat, stream, stat, errmsg)
+  end subroutine dig_seal
+
+  subroutine dig_verify(buf, off, nw, acc, slot, bad, seed, latch, lat, peer, callno, untaint, &
+                        stream, stat, errmsg)
+    !! The receiver's digest of one message: hash the nw received words at `off`,
+    !! compare with the trailer after them and write the verdict to bad(slot)
+    !! (0 / 1 / 2); with `latch` a refusal also goes to the device latch `lat`,
+    !! with the sending rank and the exchange-call number.  `untaint` as for
+    !! dig_seal.  One kernel launch up to DIG_FUSE_MAX words, three beyond.
+    integer(int32), device, intent(in)    :: buf(*)
+    integer(int64),         intent(in)    :: off, nw, seed
+    integer,                intent(in)    :: slot, peer, callno
+    integer(int64), device, intent(inout) :: acc(*)
+    integer(int32), device, intent(inout) :: bad(*)
+    logical,                intent(in)    :: latch, untaint
+    integer(int32), device, intent(inout) :: lat(*)
+    integer(cuda_stream_kind), intent(in) :: stream
+    integer,      intent(out), optional   :: stat
+    character(*), intent(out), optional   :: errmsg
+    integer :: istat
+    if (nw <= DIG_FUSE_MAX) then
+      call dig_verify_k<<<1, fuse_threads(nw), 0, stream>>>(buf, off, nw, acc, slot, bad, seed, &
+           merge(1, 0, latch), lat, peer, callno, merge(1, 0, untaint))
+      istat = cudaGetLastError()
+      call check_cuda(istat, 'halo integrity/verify launch', -1, stat, errmsg)
+      return
+    end if
+    call dig_zero_k<<<1, 32, 0, stream>>>(acc, slot, lat, merge(1, 0, untaint))
+    istat = cudaGetLastError()
+    call check_cuda(istat, 'halo integrity/zero launch', -1, stat, errmsg)
+    if (istat /= cudaSuccess) return
+    call dig_hash(buf, off, nw, acc, slot, stream, stat, errmsg)
+    if (present(stat)) then
+      if (stat /= 0) return
+    end if
+    call dig_trailer_check(buf, off, nw, acc, slot, bad, seed, latch, lat, peer, callno, &
+                           stream, stat, errmsg)
+  end subroutine dig_verify
+
+  subroutine dig_flip_bit(buf, off, word, bit, stream, stat, errmsg)
+    !! TEST HOOK: flip one bit of one word (1-based within the message at `off`).
+    integer(int32), device, intent(inout) :: buf(*)
+    integer(int64),         intent(in)    :: off, word
+    integer,                intent(in)    :: bit
+    integer(cuda_stream_kind), intent(in) :: stream
+    integer,      intent(out), optional   :: stat
+    character(*), intent(out), optional   :: errmsg
+    integer :: istat
+    call dig_flip_bit_k<<<1, 32, 0, stream>>>(buf, off, word, bit)
+    istat = cudaGetLastError()
+    call check_cuda(istat, 'halo integrity/flip launch', -1, stat, errmsg)
+  end subroutine dig_flip_bit
+
+  subroutine dig_fill_pattern(buf, off, nw, stream, stat, errmsg)
+    !! Self-test helper: a deterministic word pattern.
+    integer(int32), device, intent(inout) :: buf(*)
+    integer(int64),         intent(in)    :: off, nw
+    integer(cuda_stream_kind), intent(in) :: stream
+    integer,      intent(out), optional   :: stat
+    character(*), intent(out), optional   :: errmsg
+    integer :: istat
+    call dig_fill_pattern_k<<<hash_blocks(nw), DIG_NTHREADS, 0, stream>>>(buf, off, nw)
+    istat = cudaGetLastError()
+    call check_cuda(istat, 'halo integrity/fill launch', -1, stat, errmsg)
+  end subroutine dig_fill_pattern
+
+  subroutine dig_read_acc(acc, slot, value, stream, stat, errmsg)
+    !! Self-test helper: read one accumulator back to the host (synchronises `stream`).
+    integer(int64), device, intent(in)    :: acc(*)
+    integer,                intent(in)    :: slot
+    integer(int64),         intent(out)   :: value
+    integer(cuda_stream_kind), intent(in) :: stream
+    integer,      intent(out), optional   :: stat
+    character(*), intent(out), optional   :: errmsg
+    integer :: istat
+    integer(int64) :: h(1)
+    istat = cudaMemcpyAsync(h, acc(slot:slot), 1, cudaMemcpyDeviceToHost, stream)
+    if (istat == cudaSuccess) istat = cudaStreamSynchronize(stream)
+    call check_cuda(istat, 'halo integrity/readback', -1, stat, errmsg)
+    value = h(1)
+  end subroutine dig_read_acc
+
+end module edc_halo_integrity

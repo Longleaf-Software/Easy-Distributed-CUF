@@ -1,0 +1,205 @@
+program edc_probe_child
+  !! The pre-init hazard probe, run as a CHILD process by the library
+  !! (src/edc_host.cuf) and by edc_doctor. It decides whether NCCL
+  !! peer-to-peer is safe on this host before the parent makes its first
+  !! NCCL call, in a process that is allowed to die:
+  !!
+  !!   1. alarm(timeout): SIGALRM's default action terminates the process,
+  !!      so an NCCL P2P hang ends this child instead of
+  !!      the application;
+  !!   2. cudaMemcpyPeer every-element validation over every peer pair
+  !!      (independent of NCCL);
+  !!   3. the NCCL probe: ring bandwidth, allreduce bus bandwidth and the
+  !!      fp64 every-element round-trips.
+  !!
+  !! Exit codes (the contract src/edc_host.cuf reads): 0 P2P sound;
+  !! 3 corruption (peer copy or NCCL round-trip); 4 infrastructure
+  !! failure (a CUDA/NCCL call failed, nothing is known about P2P);
+  !! 77 fewer than two devices; killed by SIGALRM (142) or by the parent's
+  !! `timeout` (124/137) = hang. Measurements go to --result as one
+  !! &edc_probe_result namelist; human-readable lines to stdout.
+  !!
+  !! Arguments: --devices 0,1,...   (default: every visible GPU)
+  !!            --timeout <s>       (default 60; 0 = no alarm)
+  !!            --result <file>     (namelist output; default none)
+  !!            --p2p-disable       (NCCL_P2P_DISABLE=1 before init: the
+  !!                                 doctor's SHM re-test)
+  !!            --quiet
+  !! EDC_PROBE_INJECT=child:hang|child:corrupt|child:infra is the
+  !! fault-injection hook the test suite uses on healthy hosts; the
+  !! child:hang-p2p / child:corrupt-p2p variants fire only while
+  !! NCCL_P2P_DISABLE is unset, so the doctor's SHM re-test passes.
+  use cudafor
+  use edc_kinds
+  use edc_env
+  use edc_discovery
+  use edc_probe
+  use edc_version_info
+  implicit none
+  integer, allocatable :: devices(:)
+  type(gpu_topology) :: topo
+  type(probe_result) :: res
+  character(1024) :: arg, result_path
+  character(:), allocatable :: inject
+  integer :: nargs, i, timeout, stat, ndev, istat, rem, tier, ios
+  logical :: quiet, p2p_disable, peercopy_ok, ran, correctness_ok
+  real :: ring4_gbs, ring64_gbs, busbw_gbs
+  character(256) :: errmsg
+  namelist /edc_probe_result/ ran, peercopy_ok, correctness_ok, ring4_gbs, ring64_gbs, busbw_gbs, tier
+
+  timeout = 60
+  result_path = ''
+  quiet = .false.
+  p2p_disable = .false.
+  nargs = command_argument_count()
+  i = 1
+  do while (i <= nargs)
+    call get_command_argument(i, arg)
+    select case (trim(arg))
+    case ('--devices')
+      i = i + 1
+      call get_command_argument(i, arg)
+      call parse_devices(trim(arg), devices)
+    case ('--timeout')
+      i = i + 1
+      call get_command_argument(i, arg)
+      read(arg, *, iostat=ios) timeout
+      if (ios /= 0 .or. timeout < 0) then
+        print '(a)', 'edc_probe: --timeout needs a non-negative integer'
+        stop 2
+      end if
+    case ('--result')
+      i = i + 1
+      call get_command_argument(i, result_path)
+    case ('--p2p-disable')
+      p2p_disable = .true.
+    case ('--quiet')
+      quiet = .true.
+    case ('-h', '--help')
+      print '(a)', 'usage: edc_probe [--devices 0,1] [--timeout s] [--result file] [--p2p-disable] [--quiet]'
+      stop
+    case default
+      print '(a,a)', 'edc_probe: unknown argument ', trim(arg)
+      stop 2
+    end select
+    i = i + 1
+  end do
+
+  ! The watchdog first: everything below may hang on a broken platform.
+  if (timeout > 0) rem = c_alarm(int(timeout, kind(rem)))
+  if (p2p_disable) call set_env('NCCL_P2P_DISABLE', '1')
+  inject = env_value('EDC_PROBE_INJECT')
+
+  if (.not. quiet) then
+    print '(a,a)', ' edc_probe: ', edc_version()
+    if (p2p_disable) print '(a)', ' edc_probe: NCCL_P2P_DISABLE=1 (SHM re-test)'
+  end if
+
+  if (.not. allocated(devices)) then
+    istat = cudaGetDeviceCount(ndev)
+    if (istat /= cudaSuccess) ndev = 0
+    allocate(devices(max(ndev, 0)))
+    devices = [(i, i = 0, ndev-1)]
+  end if
+  ran = .false.; peercopy_ok = .false.; correctness_ok = .false.
+  ring4_gbs = -1.0; ring64_gbs = -1.0; busbw_gbs = -1.0
+  tier = TIER_UNKNOWN
+
+  if (size(devices) < 2) then
+    if (.not. quiet) print '(a)', ' edc_probe: fewer than two devices - nothing to probe (skip)'
+    call write_result()
+    stop 77
+  end if
+
+  if (inject == 'child:hang' .or. (inject == 'child:hang-p2p' .and. .not. env_is_set('NCCL_P2P_DISABLE'))) then
+    if (.not. quiet) print '(a)', ' edc_probe: EDC_PROBE_INJECT=child:hang - waiting for the watchdog'
+    do
+      rem = c_sleep(1)
+    end do
+  else if (inject == 'child:infra') then
+    if (.not. quiet) print '(a)', ' edc_probe: EDC_PROBE_INJECT=child:infra'
+    stop 4
+  end if
+
+  call discover(topo, devices, stat=stat, errmsg=errmsg)
+  if (stat /= 0) then
+    print '(a,a)', ' edc_probe: discovery failed: ', trim(errmsg)
+    stop 4
+  end if
+  tier = classify_tier(topo)
+  if (.not. quiet) print '(a,a)', ' edc_probe: tier ', tier_name(tier)
+
+  call run_peer_copy_check(devices, peercopy_ok, stat=stat, errmsg=errmsg, verbose=.not. quiet)
+  if (stat /= 0) then
+    print '(a,a)', ' edc_probe: peer-copy check failed to run: ', trim(errmsg)
+    stop 4
+  end if
+
+  call run_probe(devices, res, verbose=.not. quiet, stat=stat, errmsg=errmsg)
+  if (stat /= 0) then
+    print '(a,a)', ' edc_probe: NCCL probe failed to run: ', trim(errmsg)
+    stop 4
+  end if
+  if (.not. res%ran) then
+    print '(a)', ' edc_probe: NCCL probe did not run'
+    stop 4
+  end if
+  ran = .true.
+  correctness_ok = res%correctness_ok
+  ring4_gbs  = res%bw_gbs_4mb
+  ring64_gbs = res%bw_gbs_64mb
+  busbw_gbs  = res%busbw_gbs_ar
+
+  if (inject == 'child:corrupt' .or. (inject == 'child:corrupt-p2p' .and. .not. env_is_set('NCCL_P2P_DISABLE'))) then
+    if (.not. quiet) print '(a)', ' edc_probe: EDC_PROBE_INJECT=child:corrupt - verdict forced to corrupt'
+    correctness_ok = .false.
+  end if
+
+  call write_result()
+  if (.not. peercopy_ok .or. .not. correctness_ok) then
+    if (.not. quiet) print '(a)', ' edc_probe: VERDICT corrupt'
+    stop 3
+  end if
+  if (.not. quiet) print '(a)', ' edc_probe: VERDICT ok'
+
+contains
+
+  subroutine write_result()
+    integer :: u, ios
+    if (len_trim(result_path) == 0) return
+    open(newunit=u, file=trim(result_path), status='replace', action='write', &
+         delim='quote', iostat=ios)
+    if (ios /= 0) return
+    write(u, nml=edc_probe_result, iostat=ios)
+    close(u)
+  end subroutine write_result
+
+  subroutine parse_devices(text, devs)
+    !! '0,1,3' -> [0, 1, 3]; malformed -> exit 2.
+    character(*), intent(in) :: text
+    integer, allocatable, intent(out) :: devs(:)
+    integer :: tmp(64), n, i, j, v, ios
+    n = 0
+    i = 1
+    do while (i <= len_trim(text))
+      j = index(text(i:), ',')
+      if (j == 0) then
+        j = len_trim(text) + 1
+      else
+        j = i + j - 1
+      end if
+      v = -1
+      read(text(i:j-1), *, iostat=ios) v
+      if (ios /= 0 .or. v < 0 .or. n >= size(tmp)) then
+        print '(a,a)', 'edc_probe: bad --devices list ', trim(text)
+        stop 2
+      end if
+      n = n + 1
+      tmp(n) = v
+      i = j + 1
+    end do
+    allocate(devs(n))
+    devs = tmp(1:n)
+  end subroutine parse_devices
+
+end program edc_probe_child

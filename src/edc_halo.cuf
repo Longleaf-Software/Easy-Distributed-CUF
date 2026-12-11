@@ -1,0 +1,2749 @@
+module edc_halo
+  !! Native 3D block-decomposition halo layer.
+  !!
+  !!   call decomp_create(comm, d, gdims=[nx,ny,nz], halo=[1,1,1], &
+  !!                      periodic=[.true.,.true.,.false.])
+  !!   ... allocate u(d%shape(1), d%shape(2), d%shape(3)) on the device ...
+  !!   call update_halos(d, u)                    ! MPI mode / single rank
+  !!
+  !! Single-process multi-GPU mode (one decomp per rank) uses the grouped
+  !! per-axis pattern — see update_halos_begin/end:
+  !!
+  !!   do axis = 1, 3
+  !!     call begin_group()
+  !!     do r = 0, nloc-1
+  !!       call update_halos_begin(d(r), flds(r)%u, axis=axis)
+  !!     end do
+  !!     call end_group()
+  !!     do r = 0, nloc-1
+  !!       call update_halos_end(d(r), flds(r)%u, axis=axis)
+  !!     end do
+  !!   end do
+  !!
+  !! Lifetime rule: a decomp holds a copy of the communicator's handles —
+  !! destroy decomps BEFORE destroying the communicator they came from.
+  !! (The copy is deep, so decomp_destroy itself stays safe even when
+  !! the rule is violated; USE of a decomp whose source communicator
+  !! died is UB. Keep-alive re-create refusals preserve live
+  !! decomps — including, on the EDEAD refusal, one whose caller already
+  !! destroyed the comm; that survivor is destroy-safe but not usable.)
+  !!
+  !! In-flight rule (frozen at 1.0): for the
+  !! PER-AXIS form at most ONE direct/staged axis may be begun-but-not-ended
+  !! per decomp at a time, and every begin must be paired with an end for
+  !! the same axis — violations are refused with EDC_HALO_EGROUP (the
+  !! single staged workspace and the deferred-group enqueue rules make
+  !! anything else silently corrupt). To exchange two fields per axis,
+  !! either use two decomps or complete one field's axis before beginning
+  !! the next. The ALL-AXES form (`axis` absent; MPI mode / single rank)
+  !! tolerates `begin(u1); begin(u2); end(u1); end(u2)` on ONE decomp: the
+  !! two exchanges are stream-ordered on the comm stream and correct.
+  !!
+  !! Size limit (documented): per-face element counts pass through the
+  !! NCCL binding as default integers — faces beyond 2**31-1 elements of
+  !! one kind are out of scope (split the axis further). Complex kinds are
+  !! carried as 2n reals with the doubling done in int64, so the same
+  !! 2**31-1 ELEMENT bound applies per kind (the byte volume is 2x).
+  !!
+  !! EXPLICIT-CUT DECOMPOSITIONS (1.1, additive).  decomp_create(...,
+  !! pdims=, cuts1=, cuts2=, cuts3=, clip=) builds the geometry from
+  !! caller-supplied cut lists instead of block_range: several index
+  !! families of one application can share ONE physical cut list (shifted
+  !! per family), the allocation can be CLIPPED to the global extent
+  !! (alo/ahi carry the global index of local 1 and of local shape), cells
+  !! outside [cuts(0)+1, cuts(p)] are an unowned ring that is never
+  !! exchanged, an unsplit axis's gdims is a capacity (any array extent up
+  !! to it per call), update_halos takes a per-call width= up to the halo,
+  !! update_halos_reduce is the reverse scatter-ADD (ghost contributions
+  !! added into their owners, corners by relay, ghosts zeroed after), and
+  !! the integer kinds i4/i8 are supported.  In cut mode every split axis
+  !! stages through the workspace (no direct-from-field path) and only the
+  !! blocking forms exist; the geometry is pure host code in edc_halo_grid
+  !! (cut_face) shared with the CPU test t80, which proves rectangle
+  !! symmetry and corner completeness for any rank count.  Nothing of the
+  !! frozen block_range surface changes.
+  !!
+  !! IN-BAND INTEGRITY + NEIGHBOUR BUFFER EXCHANGE (1.1, additive).  On an
+  !! explicit-cut decomposition every message can carry a two-word digest
+  !! trailer (edc_halo_integrity): decomp_set_integrity sets the default
+  !! cadence (OFF = the 1.0 wire format, EVERY, or one call in n), the
+  !! integrity= keyword of update_halos / update_halos_reduce /
+  !! exchange_buffers overrides it per call, and a receiver whose digest
+  !! does not match returns EDC_HALO_EDIGEST without unpacking.  A refusal
+  !! never ends a multi-axis call early: every pass is still posted, so no
+  !! neighbour is left waiting.  The verdict is taken on the host by default
+  !! (a verified call synchronises the calling thread with the stream); with
+  !! HALO_VERDICT_DEVICE (decomp_set_integrity's verdict=, or the verdict=
+  !! keyword of a call) it stays on the device -- a refused face is skipped
+  !! by the unpack kernel itself, the call returns without waiting, and
+  !! decomp_integrity_check collects the refusals when the application
+  !! chooses to synchronise.
+  !! exchange_buffers(d, npair, peer_send, nw_send, peer_recv, nw_recv,
+  !! sbuf, rbuf, ldb [, integrity]) moves CALLER-PACKED integer(4) / real(4)
+  !! columns between process-grid neighbours (diagonals included) under the
+  !! same posting rules as the halo engine -- ascending peers, send then
+  !! recv, ONE group, symmetric peer = -1 skips -- and hands the received
+  !! columns back verified but not unpacked.  decomp_stats counts messages,
+  !! bytes, digests and calls; halo_inject_corruption is the one-shot test
+  !! hook that lets a consumer prove the refusal end to end.
+  use, intrinsic :: iso_fortran_env, only: real32, real64, int32, int64
+  use cudafor
+  use edc_kinds
+  use edc_halo_grid
+  use edc_halo_pack
+  use edc_halo_integrity
+  use edc_comm
+  use edc_collectives, only: send, recv, begin_group, end_group, &
+                                    allreduce, sync
+  use edc_halo_tune
+  use edc_env, only: env_value, env_is_set
+  implicit none
+  private
+
+  public :: cartesian_decomp, decomp_create, decomp_destroy
+  public :: update_halos, update_halos_begin, update_halos_end
+  public :: update_halos_reduce, decomp_prealloc, decomp_neighbor
+  public :: exchange_buffers, decomp_set_integrity, decomp_stats, decomp_reset_stats
+  public :: decomp_integrity_check
+  public :: decomp_workspace
+  public :: halo_inject_corruption
+  public :: HALO_INTEGRITY_OFF, HALO_INTEGRITY_EVERY, HALO_TRAILER_WORDS, HALO_MAX_PAIRS
+  public :: HALO_VERDICT_HOST, HALO_VERDICT_DEVICE
+  public :: HALO_TUNE_NONE, HALO_TUNE_PROBE, HALO_TUNE_CACHED
+  public :: HALO_MAX_CHUNKS
+  public :: HALO_KIND_R8, HALO_KIND_R4, HALO_KIND_C8, HALO_KIND_C4, HALO_KIND_I4, HALO_KIND_I8
+  ! re-exported so `use edc` reaches the halo error codes
+  public :: EDC_HALO_EINVAL, EDC_HALO_EGRID, EDC_HALO_EWIDTH, EDC_HALO_EGROUP, &
+            EDC_HALO_EDEAD, EDC_HALO_ESHAPE, EDC_HALO_EALLOC, EDC_HALO_EFACE, &
+            EDC_HALO_ECUTS, EDC_HALO_EDIGEST, EDC_HALO_EBUF, EDC_HALO_EPEER
+
+  !> Tuning modes for decomp_create when pdims is omitted. NONE = the
+  !> deterministic heuristic. PROBE = measure every valid
+  !> factor triple with real halo updates and keep the fastest (collective
+  !> — MPI path; single-rank cliques degenerate to the heuristic). CACHED
+  !> = consult the per-machine namelist cache first; on a miss, probe
+  !> (MPI) or fall back to the heuristic (single-process) and append the
+  !> verdict (rank 0 writes).
+  integer, parameter :: HALO_TUNE_NONE   = 0
+  integer, parameter :: HALO_TUNE_PROBE  = 1
+  integer, parameter :: HALO_TUNE_CACHED = 2
+
+  !> Datatype ids of the halo engine (decomp_prealloc).  The same numbering
+  !> as the templates' EDC_KIND.
+  integer, parameter :: HALO_KIND_R8 = 1
+  integer, parameter :: HALO_KIND_R4 = 2
+  integer, parameter :: HALO_KIND_C8 = 3
+  integer, parameter :: HALO_KIND_C4 = 4
+  integer, parameter :: HALO_KIND_I4 = 5
+  integer, parameter :: HALO_KIND_I8 = 6
+  !> Slot alignment per kind in elements (256 bytes / element size); must
+  !> equal the EDC_ALIGN of the template instantiations below.
+  integer, parameter :: KIND_ALIGN(6) = [32, 64, 16, 32, 64, 32]
+  !> Explicit-cut workspace slots carry this many spare elements so a
+  !> later in-band integrity trailer changes no layout.
+  integer, parameter :: HALO_TRAILER_ELEMS = 2
+
+  !> Probe protocol (cuDecomp's warmup/trial/skip_threshold, §3.1).
+  integer, parameter :: TUNE_N_WARM  = 2
+  integer, parameter :: TUNE_N_TRIAL = 3
+  real,    parameter :: TUNE_SKIP_FACTOR = 2.0
+
+  !> Halo granularity (sub-chunk count). Since 1.0 the tier default is 1
+  !> (whole-face messages) on EVERY tier: the NVLink sweep on the NVLink
+  !> reference host shows K=1 fastest up to
+  !> 68 MB faces because the per-op cost dominates the per-chunk transfer.
+  !> K>1 stays an opt-in via decomp_create's `chunks` arg or the
+  !> EDC_HALO_CHUNKS env (precedence arg > env > tier), clamped to
+  !> [1, HALO_MAX_CHUNKS]. Any K is correctness-equivalent, so MPI ranks
+  !> adopt the comm-min rather than erroring on divergence.
+  integer, parameter :: HALO_MAX_CHUNKS     = 8
+  !> Bound on the create-path wait for a non-blocking communicator's
+  !> in-progress collectives (seconds; matches the communicator's own
+  !> finalize/init polls).
+  real(8), parameter :: HALO_INPROGRESS_TIMEOUT_S = 120.0_8
+  !> Retained privately as the value of the former NVLink-tier default
+  !> (4 before 1.0, 1 since): the default is 1 on every tier since the
+  !> NVLink sweep, and sub-chunking is opt-in via `chunks=` /
+  !> EDC_HALO_CHUNKS. Not public.
+  integer, parameter :: HALO_CHUNKS_NVLINK  = 1
+
+  !> Most recent measured probe winner (ms), consumed by the CACHED
+  !> append path (single-process model: one thread, plain module state).
+  real, save :: last_probe_ms_ = -1.0
+
+  !> Per-axis exchange cases.
+  integer, parameter :: AXIS_NONE   = 0  !! pdims == 1, not periodic
+  integer, parameter :: AXIS_SELF   = 1  !! pdims == 1, periodic: local wrap
+  integer, parameter :: AXIS_DIRECT = 2  !! axis 3: contiguous, no staging
+  integer, parameter :: AXIS_STAGED = 3  !! axes 1-2: 4-slot workspace
+
+  !> Face selectors for face_region.
+  integer, parameter :: FACE_SL = 1, FACE_SH = 2, FACE_RL = 3, FACE_RH = 4
+
+  type :: cartesian_decomp
+    !! One rank's tile of a 3D block-decomposed structured grid. Geometry
+    !! components are read-only outputs of decomp_create; the machinery
+    !! below them is private.
+    integer :: gdims(3)  = 0        !! global grid cells
+    integer :: pdims(3)  = 0        !! process grid (from arg or heuristic)
+    integer :: coords(3) = 0        !! this rank's block coordinates (1-based)
+    integer :: lo(3) = 0, hi(3) = -1 !! owned index range in global coordinates
+    integer :: shape(3)  = 0        !! local allocation shape incl. halos
+    integer :: halo(3)   = 0        !! halo depth per axis (symmetric)
+    logical :: periodic(3) = .false.
+    integer :: neighbors(2,3) = -1  !! (lo/hi, axis) global ranks; -1 = edge
+    integer :: chunks = 1           !! effective sub-chunk count; 1 = whole-face
+    integer :: alo(3) = 0, ahi(3) = -1 !! allocation range in GLOBAL coordinates: local index 1 is
+                                    !! global alo (block_range mode: lo-halo / hi+halo; clip mode: clipped)
+    logical :: explicit_cuts = .false. !! built from cuts= (1.1)
+    logical :: clip = .false.       !! allocation clipped to [1, gdims] (cut mode only)
+    type(communicator), private :: comm_       !! handle copy (see lifetime rule)
+    integer, allocatable, private :: cuts1_(:), cuts2_(:), cuts3_(:) !! (0:pdims(a)), cut mode
+    integer,            private :: xlo_(3) = 0, xhi_(3) = -1 !! owned-by-someone range per axis
+    integer,            private :: rank_ = -1  !! 0-based rank in comm_
+    integer,            private :: num_sms_ = 0
+    integer(int64),     private :: slot_elems_ = 0  !! max staged face, unaligned
+    logical,            private :: live_ = .false.
+    ! One DIRECT/STAGED axis may be begun-but-not-ended per decomp at a
+    ! time (the workspace has one slot set; cross-axis batching in one
+    ! group would pack stale corners). 0 = none in flight.
+    integer,            private :: pending_axis_ = 0
+    ! Datatype (EDC_KIND: r8=1 r4=2 c8=3 c4=4) of the in-flight begin, so a
+    ! begin/end pair of mismatched kind on the same axis is refused rather
+    ! than unpacking the wrong workspace (4 type families share the
+    ! pending slot). 0 = none in flight.
+    integer,            private :: pending_kind_ = 0
+    ! overlap machinery: all-axes begin/end runs the exchange
+    ! on comm_stream_, fenced by ready_ev_ (caller -> comm) and done_ev_
+    ! (comm -> caller).
+    integer(cuda_stream_kind), private :: comm_stream_ = 0
+    type(cudaEvent),           private :: ready_ev_
+    type(cudaEvent),           private :: done_ev_
+    logical,                   private :: overlap_ready_ = .false.
+    ! sub-chunk pipeline machinery: a second internal
+    ! stream carries pack/unpack while comm_stream_ carries NCCL; per-chunk
+    ! events hand off between them; join_a_/join_b_ are the cross-axis and
+    ! exit two-way fences. Created only when chunks > 1.
+    integer(cuda_stream_kind), private :: pack_stream_ = 0
+    type(cudaEvent), allocatable, private :: pack_ev_(:)
+    type(cudaEvent), allocatable, private :: comm_ev_(:)
+    type(cudaEvent),           private :: join_a_, join_b_
+    logical,                   private :: pipe_ready_ = .false.
+    real(real64),    device, allocatable, private :: work_r8(:)
+    real(real32),    device, allocatable, private :: work_r4(:)
+    complex(real64), device, allocatable, private :: work_c8(:)
+    complex(real32), device, allocatable, private :: work_c4(:)
+    integer(int32),  device, allocatable, private :: work_i4(:)
+    integer(int64),  device, allocatable, private :: work_i8(:)
+    ! in-band integrity (1.1): the default cadence, its phase counter (advances
+    ! once per call in SPMD order), where the verdict is taken by default
+    ! (HALO_VERDICT_*), the one-shot test injector, the traffic counters, and
+    ! the digest scratch incl. the device latch (allocated with the first
+    ! workspace / decomp_prealloc or the first verified exchange_buffers call,
+    ! never after).
+    integer,            private :: integrity_ = 0
+    integer,            private :: dig_phase_ = 0
+    integer,            private :: verdict_ = HALO_VERDICT_HOST
+    integer,            private :: inj_slot_ = 0, inj_word_ = 0, inj_bit_ = 0
+    integer(int64),     private :: n_msg_ = 0, n_bytes_ = 0, n_dig_ = 0, n_calls_ = 0
+    integer(int64),  device, allocatable, private :: dig_acc_(:)
+    integer(int32),  device, allocatable, private :: dig_bad_(:)
+    integer(int32),  device, allocatable, private :: dig_lat_(:)
+  end type cartesian_decomp
+
+  interface update_halos
+    !! Blocking-style halo update (stream-ordered): all axes, or one axis.
+    !! `width=` (cut mode) exchanges fewer cells than the halo.
+    module procedure update_halos_r8, update_halos_r4
+    module procedure update_halos_c8, update_halos_c4
+    module procedure update_halos_i4, update_halos_i8
+  end interface update_halos
+
+  interface update_halos_begin
+    !! Overlap form: pack + post the exchange (see module header pattern).
+    module procedure update_halos_begin_r8, update_halos_begin_r4
+    module procedure update_halos_begin_c8, update_halos_begin_c4
+    module procedure update_halos_begin_i4, update_halos_begin_i8
+  end interface update_halos_begin
+
+  interface update_halos_end
+    !! Overlap form: unpack staged faces / order the caller's stream.
+    module procedure update_halos_end_r8, update_halos_end_r4
+    module procedure update_halos_end_c8, update_halos_end_c4
+    module procedure update_halos_end_i4, update_halos_end_i8
+  end interface update_halos_end
+
+  interface update_halos_reduce
+    !! Reverse scatter-add (cut mode): ghost contributions are ADDED into
+    !! their owners in a fixed order, then the ghosts are zeroed.
+    module procedure update_halos_reduce_r8, update_halos_reduce_r4
+    module procedure update_halos_reduce_c8, update_halos_reduce_c4
+    module procedure update_halos_reduce_i4, update_halos_reduce_i8
+  end interface update_halos_reduce
+
+  interface exchange_buffers
+    !! Caller-packed neighbour buffer exchange (1.1): integer(4) or real(4)
+    !! columns, verified in band, never unpacked by edc.
+    module procedure exchange_buffers_r4, exchange_buffers_i4
+  end interface exchange_buffers
+
+contains
+
+  subroutine decomp_create(comm, decomp, gdims, halo, rank, pdims, periodic, &
+                           tune_mode, cache_file, chunks, stat, errmsg, &
+                           cuts1, cuts2, cuts3, clip)
+    !! Public entry: see decomp_create_impl for the contract. (The
+    !! internal `from_probe` switch is not part of the public keyword
+    !! surface — keyword names are API since 1.0.)  cuts1/2/3 and clip
+    !! (1.1) select the explicit-cut geometry (module header).
+    type(communicator),     intent(in)    :: comm
+    type(cartesian_decomp), intent(inout) :: decomp
+    integer,      intent(in)            :: gdims(3)
+    integer,      intent(in)            :: halo(3)
+    integer,      intent(in),  optional :: rank
+    integer,      intent(in),  optional :: pdims(3)
+    logical,      intent(in),  optional :: periodic(3)
+    integer,      intent(in),  optional :: tune_mode
+    character(*), intent(in),  optional :: cache_file
+    integer,      intent(in),  optional :: chunks
+    integer,      intent(in),  optional :: cuts1(0:), cuts2(0:), cuts3(0:)
+    logical,      intent(in),  optional :: clip
+    integer,      intent(out), optional :: stat
+    character(*), intent(out), optional :: errmsg
+    call decomp_create_impl(comm, decomp, gdims, halo, rank, pdims, periodic, &
+                            tune_mode, cache_file, chunks, stat, errmsg, &
+                            cuts1=cuts1, cuts2=cuts2, cuts3=cuts3, clip=clip)
+  end subroutine decomp_create
+
+  subroutine decomp_create_impl(comm, decomp, gdims, halo, rank, pdims, &
+                                periodic, tune_mode, cache_file, chunks, &
+                                stat, errmsg, from_probe, cuts1, cuts2, cuts3, clip)
+    !! Create a 3D block decomposition over `comm`. pdims omitted => the
+    !! deterministic exchange-cost heuristic, or measured/cached
+    !! tuning per `tune_mode`; `cache_file` overrides the tuning-cache
+    !! location for the CACHED mode. In MPI mode `rank` defaults to
+    !! comm%my_rank(); in single-process multi-GPU mode it is required
+    !! (one decomp per rank).
+    !!
+    !! Re-create contract (keep-alive; the same contract as
+    !! pencil_create): a REFUSED re-create — any validation,
+    !! agreed-resolution, face-bound, chunk-adoption, or device-pin
+    !! failure — leaves a live decomp UNTOUCHED and usable (in MPI mode
+    !! the refusal is agreed, so every rank keeps or rebuilds together).
+    !! A successful re-create tears the old decomp down exactly once —
+    !! stream, events and workspace released, never leaked (an earlier
+    !! intent(out) declaration silently wiped them). Only a BUILD failure
+    !! after the teardown window leaves the object dead (and clean).
+    !!
+    !! `chunks` overrides the tier-adaptive halo sub-chunk count
+    !! (precedence chunks > EDC_HALO_CHUNKS env > tier default),
+    !! clamped to [1, HALO_MAX_CHUNKS]; the effective value is reported as
+    !! `decomp%chunks`. Sub-chunk pipelining engages only on the all-axes
+    !! overlap path in both-halves mode (MPI / single rank); single-process
+    !! multi-rank always runs whole-face and reports chunks == 1.
+    type(communicator),     intent(in)    :: comm
+    type(cartesian_decomp), intent(inout) :: decomp
+    integer,      intent(in)            :: gdims(3)
+    integer,      intent(in)            :: halo(3)
+    integer,      intent(in),  optional :: rank
+    integer,      intent(in),  optional :: pdims(3)
+    logical,      intent(in),  optional :: periodic(3)
+    integer,      intent(in),  optional :: tune_mode
+    character(*), intent(in),  optional :: cache_file
+    integer,      intent(in),  optional :: chunks
+    integer,      intent(out), optional :: stat
+    character(*), intent(out), optional :: errmsg
+    logical,      intent(in),  optional :: from_probe  !! internal: skip the
+                                          !! collective chunk-adopt reduce so
+                                          !! probe throwaway creates stay local
+    integer,      intent(in),  optional :: cuts1(0:), cuts2(0:), cuts3(0:)
+    logical,      intent(in),  optional :: clip
+    integer :: n, r, a, b, istat, lo_, hi_
+    integer :: pd(3), nk
+    logical :: user_chunks, bh, probe
+    integer(int64) :: ex(3), face
+    type(cudaDeviceProp) :: prop
+    integer :: vfail, facefail, pinfail, num_sms
+    character(256) :: vmsg
+    logical :: per(3)
+    integer :: dcoords(3), dlo(3), dhi(3), dshape(3), dnbrs(2, 3)
+    integer :: dalo(3), dahi(3), dxlo(3), dxhi(3)
+    logical :: use_cuts, do_clip
+    integer :: xcrc
+    integer, allocatable :: c1(:), c2(:), c3(:)
+
+    ! Keep-alive contract (same discipline as pencil_create): EVERY
+    ! refusal below — comm liveness, validation, agreed resolution, face
+    ! bound, chunk adoption, device pin/properties — is decided BEFORE a
+    ! live decomp's teardown window, so a REFUSED re-create leaves the
+    ! existing decomp untouched and usable. Only build failures after
+    ! the teardown leave it dead+clean. Usability of a kept-alive decomp
+    ! presumes the module lifetime rule (the communicator outlives the
+    ! decomp) was honored: decomp%comm_ is a deep copy, so destroy stays
+    ! safe regardless, but USE after the source comm died is UB.
+    if (.not. comm%is_live()) then
+      call halo_fail(EDC_HALO_EDEAD, 'decomp_create', &
+                     'communicator is not live', stat, errmsg)
+      return
+    end if
+    n = comm%nranks()
+    probe = .false.
+    if (present(from_probe)) probe = from_probe
+
+    ! Rank-local validation accumulates into vfail instead
+    ! of returning: in MPI mode the outcome is AGREED across the comm
+    ! before any collective below (tuned resolution, pdims_consistency,
+    ! adopt_nchunks are NCCL collectives — a rank-local early return
+    ! under divergent misuse/arguments would strand the healthy rank
+    ! in a later collective). Probe throwaway creates keep
+    ! local returns: probe_pdims agrees per-candidate setup afterwards.
+    vfail = 0
+    vmsg  = ''
+
+    ! rank resolution
+    if (comm%my_rank() >= 0) then
+      r = comm%my_rank()
+      if (present(rank)) then
+        if (rank /= r) then
+          vfail = EDC_HALO_EINVAL
+          vmsg  = 'rank must equal comm%my_rank() in MPI mode'
+        end if
+      end if
+    else if (present(rank)) then
+      if (rank < 0 .or. rank >= n) then
+        call halo_fail(EDC_HALO_EINVAL, 'decomp_create', &
+                       'rank out of range', stat, errmsg)
+        return
+      end if
+      r = rank
+    else if (n == 1) then
+      r = 0
+    else
+      call halo_fail(EDC_HALO_EINVAL, 'decomp_create', &
+           'rank is required in single-process multi-GPU mode '// &
+           '(one decomp per rank)', stat, errmsg)
+      return
+    end if
+
+    block
+      integer :: tmode
+      tmode = HALO_TUNE_NONE
+      if (present(tune_mode)) tmode = tune_mode
+      per = .false.
+      if (present(periodic)) per = periodic
+      use_cuts = present(cuts1) .or. present(cuts2) .or. present(cuts3)
+      do_clip = .false.
+      if (present(clip)) do_clip = clip
+      xcrc = 0
+
+      if (vfail == 0 .and. &
+          (tmode < HALO_TUNE_NONE .or. tmode > HALO_TUNE_CACHED)) then
+        vfail = EDC_HALO_EINVAL
+        vmsg  = 'unknown tune_mode'
+      end if
+      if (vfail == 0 .and. use_cuts .and. .not. present(pdims)) then
+        vfail = EDC_HALO_EINVAL
+        vmsg  = 'explicit cuts (cuts1/cuts2/cuts3=) need an explicit pdims='
+      end if
+      if (vfail == 0 .and. do_clip .and. .not. use_cuts) then
+        vfail = EDC_HALO_EINVAL
+        vmsg  = 'clip=.true. needs explicit cuts (the block_range allocation '// &
+                'owned + 2*halo is a frozen 1.0 contract)'
+      end if
+      if (vfail == 0 .and. use_cuts .and. probe) then
+        vfail = EDC_HALO_EINVAL
+        vmsg  = 'explicit cuts cannot be probed'
+      end if
+      if (vfail == 0 .and. present(pdims)) then
+        if (tmode /= HALO_TUNE_NONE) then
+          vfail = EDC_HALO_EINVAL
+          vmsg  = 'explicit pdims cannot be combined with tune_mode '// &
+                  'PROBE/CACHED'
+        else if (use_cuts) then
+          pd = pdims
+          if (any(gdims < 1) .or. any(halo < 0) .or. any(pd < 1)) then
+            vfail = EDC_HALO_EINVAL
+            vmsg  = 'gdims must be >= 1, halo >= 0, pdims >= 1'
+          else if (product(pd) /= n) then
+            vfail = EDC_HALO_EGRID
+            vmsg  = 'product(pdims) does not equal nranks (explicit cuts)'
+          else
+            call fill_cuts(gdims, pd, cuts1, cuts2, cuts3, c1, c2, c3)
+            call cut_validate(gdims, pd, halo, per, c1, c2, c3, vfail, vmsg)
+            if (vfail == 0) xcrc = cut_crc(c1, c2, c3, do_clip)
+          end if
+        else
+          pd = pdims
+          call validate_grid(gdims, pd, halo, n, vfail, vmsg)
+        end if
+      else if (vfail == 0 .and. tmode == HALO_TUNE_NONE) then
+        ! deterministic heuristic is rank-local: run it pre-agreement
+        call choose_pdims(n, gdims, halo, pd, vfail, vmsg)
+      end if
+
+      ! agreement point (narrow): all rank-local
+      ! validation above is combined op_max across the comm; every rank
+      ! proceeds or refuses together. Single-process and probe paths
+      ! refuse locally (no cross-process strand exists there).
+      if (comm%my_rank() >= 0 .and. n > 1 .and. .not. probe) then
+        block
+          integer :: pdraw(3)
+          pdraw = 0
+          if (present(pdims)) pdraw = pdims
+          call agree_create(comm, r, vfail, vmsg, gdims, halo, per, tmode, pdraw, &
+                            xcrc, stat, errmsg)
+        end block
+        if (failed(stat)) return
+      end if
+      if (vfail /= 0) then
+        if (len_trim(vmsg) == 0) then
+          ! uniform peer text: `<step> failed on another rank
+          ! (<SYMBOL> = n)`; a raw CUDA code from the device pin has none
+          if (len(halo_code_name(vfail)) > 0) then
+            write(vmsg, '(a,a,a,i0,a)') 'validation failed on another rank (', &
+              halo_code_name(vfail), ' = ', vfail, ')'
+          else
+            write(vmsg, '(a,i0,a)') &
+              'validation failed on another rank (raw code ', vfail, ')'
+          end if
+        end if
+        call halo_fail(vfail, 'decomp_create', trim(vmsg), stat, errmsg)
+        return
+      end if
+
+      if (.not. present(pdims)) then
+        select case (tmode)
+        case (HALO_TUNE_NONE)
+          ! pd already chosen pre-agreement
+        case (HALO_TUNE_PROBE)
+          call resolve_tuned(comm, n, r, gdims, halo, per, .false., pd, &
+                             stat, errmsg)
+          if (failed(stat)) return
+        case (HALO_TUNE_CACHED)
+          call resolve_cached(comm, n, r, gdims, halo, per, cache_file, pd, &
+                              stat, errmsg)
+          if (failed(stat)) return
+        end select
+      end if
+      ! MPI-mode cross-rank agreement of the RESOLVED pdims — extended
+      ! from tuned modes to EVERY mode: heuristic or
+      ! explicit pdims diverge only under divergent caller arguments,
+      ! which previously built silently inconsistent decompositions
+      ! (corrupt/hang class); now a collective EDC_HALO_EGRID on all
+      ! ranks together. (Symmetry: component-wise max of two distinct
+      ! equal-product factorizations equals neither, so every rank sees
+      ! the mismatch.)
+      if (comm%my_rank() >= 0 .and. n > 1 .and. .not. probe) then
+        call pdims_consistency(comm, r, pd, stat, errmsg)
+        if (failed(stat)) return
+      end if
+
+    end block
+
+    ! ---- geometry into LOCALS: nothing on the decomp
+    ! is written until after the teardown window, so every refusal below
+    ! leaves a live decomp bit-untouched (a late EFACE/adopt refusal
+    ! must not clobber the survivor's geometry) ----
+    if (use_cuts) then
+      call cut_rank_geometry(gdims, pd, halo, do_clip, c1, c2, c3, r, &
+                             dcoords, dlo, dhi, dalo, dahi, dxlo, dxhi)
+      dshape = dahi - dalo + 1
+      do a = 1, 3
+        dnbrs(1, a) = neighbor_rank(pd, dcoords, a, -1, .false.)
+        dnbrs(2, a) = neighbor_rank(pd, dcoords, a, +1, .false.)
+      end do
+    else
+      dcoords = coords_from_rank(pd, r)
+      do a = 1, 3
+        call block_range(gdims(a), pd(a), dcoords(a), lo_, hi_)
+        dlo(a) = lo_
+        dhi(a) = hi_
+        dshape(a) = (hi_ - lo_ + 1) + 2*halo(a)
+        dalo(a) = lo_ - halo(a)
+        dahi(a) = hi_ + halo(a)
+        dxlo(a) = 1
+        dxhi(a) = gdims(a)
+        dnbrs(1, a) = neighbor_rank(pd, dcoords, a, -1, per(a))
+        dnbrs(2, a) = neighbor_rank(pd, dcoords, a, +1, per(a))
+      end do
+    end if
+
+    ! Cross-rank face counts traverse the wrappers'
+    ! default-integer size()/count path, so any face beyond 2**31-1
+    ! elements silently overflows BEFORE the complex cores' int64
+    ! doubling — refuse at create. Rank-local verdict here; in MPI mode
+    ! it is AGREED by riding adopt_nchunks' allreduce below (divergent
+    ! gdims must not strand a rank), elsewhere it refuses locally.
+    facefail = 0
+    block
+      integer(int64) :: fex(3), felems
+      integer :: fa, fb
+      fex = int(dshape, int64)
+      do fa = 1, 3
+        if (pd(fa) > 1 .and. halo(fa) > 0) then
+          felems = int(halo(fa), int64)
+          do fb = 1, 3
+            if (fb /= fa) felems = felems * fex(fb)
+          end do
+          if (use_cuts) felems = felems + HALO_TRAILER_ELEMS
+          if (felems > 2147483647_int64) facefail = EDC_HALO_EFACE
+        end if
+      end do
+    end block
+
+    ! ---- device pin + properties into LOCALS: a soft
+    ! failure here must NOT return before the reduce below — in MPI mode
+    ! the verdict RIDES adopt_nchunks' agreed refusal (a rank-local
+    ! return would strand peers in the reduce: the strand window the
+    ! pre-1.0 order shipped, with the pin BETWEEN pdims_consistency and
+    ! the reduce). A hard-dead device cannot join any NCCL agreement at
+    ! all (the agreement helpers pin it too) — a known residual
+    ! limitation. ----
+    pinfail = 0
+    num_sms = 0
+    istat = cudaSetDevice(comm%device(r))
+    if (istat /= cudaSuccess) then
+      pinfail = istat
+    else
+      istat = cudaGetDeviceProperties(prop, comm%device(r))
+      if (istat /= cudaSuccess) then
+        pinfail = istat
+      else
+        num_sms = prop%multiProcessorCount
+      end if
+    end if
+
+    ! Resolve tier-adaptive sub-chunk granularity (arg > env >
+    ! tier), clamp, then in MPI mode adopt the comm-min so every neighbour
+    ! pair posts an identical message count. Probe throwaway
+    ! creates skip the collective so decomp_create stays local on that
+    ! path (an earlier revision reset `probe` here by mistake and sent
+    ! MPI probe creates into the reduce). The face-bound AND
+    ! pin/props verdicts ride this allreduce (negated op_min = op_max),
+    ! so the chunk adoption and every remaining refusal are agreed in
+    ! ONE collective — no extra op, no strand window.
+    call resolve_nchunks(comm%tier(), chunks, nk, user_chunks)
+    facefail = max(facefail, pinfail)
+    if (comm%my_rank() >= 0 .and. n > 1 .and. .not. probe) then
+      call adopt_nchunks(comm, r, nk, facefail, stat, errmsg)
+      if (failed(stat)) return
+    end if
+    if (facefail /= 0) then
+      ! agreed (or, single-process/probe path, local) refusal — the live
+      ! decomp survives (keep-alive). The winning code is the comm-max,
+      ! so the failing step may be on another rank.
+      if (facefail == EDC_HALO_EFACE) then
+        call halo_fail(EDC_HALO_EFACE, 'decomp_create', &
+             'a cross-rank halo face exceeds the 2**31-1 element bound '// &
+             '(counts are default integer through the send/recv binding) '// &
+             '— split the grid over more ranks or reduce the halo depth '// &
+             '(agreed refusal: the oversize face may be on another rank)', &
+             stat, errmsg)
+      else
+        call check_cuda(facefail, &
+             'decomp_create/device pin-or-properties (agreed refusal; '// &
+             'possibly on another rank)', r, stat, errmsg)
+      end if
+      return
+    end if
+    ! honest introspection: single-process multi-rank never pipelines (the
+    ! per-axis grouped path is whole-face), so report the real value.
+    bh = (comm%my_rank() >= 0 .or. comm%nranks() == 1)
+    if (nk > 1 .and. .not. bh .and. any(pd > 1)) then
+      if (user_chunks) &
+        print *, 'edc WARNING: chunks>1 ignored — single-process '// &
+                 'multi-rank halo runs whole-face; use MPI one-rank-per-process'
+      nk = 1
+    end if
+
+    ! ---- teardown window: every refusal is decided and
+    ! every collective has completed, so a live old decomp is torn down
+    ! only when the build WILL be attempted. decomp_destroy is
+    ! rank-local and never returns nonzero — no agreement window (the
+    ! pencil needed one because cudecompFinalize is failable AND
+    ! collective; here it would reduce a constant). ----
+    if (decomp%live_) call decomp_destroy(decomp)
+
+    ! ---- build. decomp_destroy re-pins the DYING
+    ! decomp's device and module policy never restores, so the build
+    ! device is re-pinned FIRST — without it a re-create targeting a
+    ! different rank/device lands its stream/events/pipe on the old
+    ! device. Failure from here down is a BUILD failure: the object ends
+    ! dead+clean. ----
+    istat = cudaSetDevice(comm%device(r))
+    call check_cuda(istat, 'decomp_create/cudaSetDevice', r, stat, errmsg)
+    if (istat /= cudaSuccess) return
+
+    decomp%gdims     = gdims
+    decomp%pdims     = pd
+    decomp%halo      = halo
+    decomp%periodic  = per
+    decomp%coords    = dcoords
+    decomp%lo        = dlo
+    decomp%hi        = dhi
+    decomp%shape     = dshape
+    decomp%neighbors = dnbrs
+    decomp%num_sms_  = num_sms
+    decomp%alo       = dalo
+    decomp%ahi       = dahi
+    decomp%xlo_      = dxlo
+    decomp%xhi_      = dxhi
+    decomp%explicit_cuts = use_cuts
+    decomp%clip      = do_clip
+    if (use_cuts) then
+      allocate(decomp%cuts1_(0:pd(1)), decomp%cuts2_(0:pd(2)), decomp%cuts3_(0:pd(3)))
+      decomp%cuts1_(0:pd(1)) = c1(0:pd(1))
+      decomp%cuts2_(0:pd(2)) = c2(0:pd(2))
+      decomp%cuts3_(0:pd(3)) = c3(0:pd(3))
+    end if
+
+    ! overlap machinery; every partial-failure path releases
+    ! exactly what was created (ready_ev_ once leaked when done_ev_
+    ! creation failed)
+    istat = cudaStreamCreate(decomp%comm_stream_)
+    call check_cuda(istat, 'decomp_create/cudaStreamCreate', r, stat, errmsg)
+    if (istat /= cudaSuccess) return
+    istat = cudaEventCreateWithFlags(decomp%ready_ev_, cudaEventDisableTiming)
+    if (istat /= cudaSuccess) then
+      istat = cudaStreamDestroy(decomp%comm_stream_)
+      call halo_fail(EDC_HALO_EALLOC, 'decomp_create', &
+                     'overlap event creation failed', stat, errmsg)
+      return
+    end if
+    istat = cudaEventCreateWithFlags(decomp%done_ev_, cudaEventDisableTiming)
+    if (istat /= cudaSuccess) then
+      istat = cudaEventDestroy(decomp%ready_ev_)
+      istat = cudaStreamDestroy(decomp%comm_stream_)
+      call halo_fail(EDC_HALO_EALLOC, 'decomp_create', &
+                     'overlap event creation failed', stat, errmsg)
+      return
+    end if
+    decomp%overlap_ready_ = .true.
+
+    ! staged-slot sizing: axes 1-2 only — axis 3 never stages (block_range
+    ! mode); every split axis in cut mode, plus the trailer headroom
+    ex = int(dshape, int64)
+    decomp%slot_elems_ = 0
+    do a = 1, 3
+      if (pd(a) > 1 .and. (use_cuts .or. a <= 2)) then
+        face = int(halo(a), int64)
+        do b = 1, 3
+          if (b /= a) face = face * ex(b)
+        end do
+        decomp%slot_elems_ = max(decomp%slot_elems_, face)
+      end if
+    end do
+    if (use_cuts) decomp%slot_elems_ = decomp%slot_elems_ + HALO_TRAILER_ELEMS
+
+    decomp%chunks = nk
+
+    ! the two-stream pipeline resources, only when chunks > 1.
+    if (decomp%chunks > 1) then
+      call create_pipe(decomp, stat, errmsg)
+      if (failed(stat)) then
+        call release_overlap(decomp)
+        return
+      end if
+    end if
+
+    decomp%rank_ = r
+    decomp%comm_ = comm
+    decomp%live_ = .true.
+    call halo_ok(stat, errmsg)
+  end subroutine decomp_create_impl
+
+  subroutine decomp_destroy(decomp, stat, errmsg)
+    !! Release the decomp's device workspace. Best-effort; the communicator
+    !! itself is NOT touched (the decomp only holds a handle copy).
+    type(cartesian_decomp), intent(inout)  :: decomp
+    integer,      intent(out), optional    :: stat
+    character(*), intent(out), optional    :: errmsg
+    integer :: istat
+    if (decomp%live_) then
+      istat = cudaSetDevice(decomp%comm_%device(decomp%rank_))
+      if (allocated(decomp%work_r8)) deallocate(decomp%work_r8)
+      if (allocated(decomp%work_r4)) deallocate(decomp%work_r4)
+      if (allocated(decomp%work_c8)) deallocate(decomp%work_c8)
+      if (allocated(decomp%work_c4)) deallocate(decomp%work_c4)
+      if (allocated(decomp%work_i4)) deallocate(decomp%work_i4)
+      if (allocated(decomp%work_i8)) deallocate(decomp%work_i8)
+      if (allocated(decomp%dig_acc_)) deallocate(decomp%dig_acc_)
+      if (allocated(decomp%dig_bad_)) deallocate(decomp%dig_bad_)
+      if (allocated(decomp%dig_lat_)) deallocate(decomp%dig_lat_)
+      call destroy_pipe(decomp)
+      call release_overlap(decomp)
+    end if
+    if (allocated(decomp%cuts1_)) deallocate(decomp%cuts1_)
+    if (allocated(decomp%cuts2_)) deallocate(decomp%cuts2_)
+    if (allocated(decomp%cuts3_)) deallocate(decomp%cuts3_)
+    decomp%alo = 0
+    decomp%ahi = -1
+    decomp%xlo_ = 0
+    decomp%xhi_ = -1
+    decomp%explicit_cuts = .false.
+    decomp%clip = .false.
+    decomp%live_  = .false.
+    decomp%rank_  = -1
+    decomp%gdims  = 0
+    decomp%pdims  = 0
+    decomp%coords = 0
+    decomp%lo     = 0
+    decomp%hi     = -1
+    decomp%shape  = 0
+    decomp%halo   = 0
+    decomp%periodic  = .false.
+    decomp%neighbors = -1
+    decomp%slot_elems_ = 0
+    decomp%pending_axis_ = 0
+    decomp%pending_kind_ = 0
+    decomp%integrity_ = 0
+    decomp%dig_phase_ = 0
+    decomp%verdict_ = HALO_VERDICT_HOST
+    call disarm_injector(decomp)
+    call decomp_reset_stats(decomp)
+    call halo_ok(stat, errmsg)
+  end subroutine decomp_destroy
+
+  ! ================= internal, type-independent helpers =================
+
+  logical function failed(stat)
+    !! True when an optional stat is present and nonzero (absent stat means
+    !! failures already error-stopped inside the failing call).
+    integer, intent(in), optional :: stat
+    failed = .false.
+    if (present(stat)) failed = stat /= 0
+  end function failed
+
+  subroutine settle_inprogress(comm, r, stat, errmsg)
+    !! Non-blocking communicators: a wrapper collective may report
+    !! ncclInProgress (raw stat 7) while NCCL is still enqueuing it. The
+    !! create-path agreements poll comm%async_error(r) to completion
+    !! (bounded HALO_INPROGRESS_TIMEOUT_S) and clear the stat, so a
+    !! non-blocking communicator can carry a decomp_create; on expiry the
+    !! stat stays 7 with a message.
+    type(communicator), intent(in)      :: comm
+    integer,            intent(in)      :: r
+    integer,      intent(inout), optional :: stat
+    character(*), intent(out),   optional :: errmsg
+    integer(8) :: t0, t1, trate
+    integer :: ae
+    if (.not. present(stat)) return
+    if (stat /= 7) return
+    call system_clock(t0, trate)
+    do
+      ae = comm%async_error(r)
+      if (ae == 0) then
+        stat = 0
+        if (present(errmsg)) errmsg = ''
+        return
+      end if
+      if (ae /= 7) exit                    ! a real async error (or query failure)
+      call system_clock(t1)
+      if (real(t1-t0, 8)/real(trate, 8) > HALO_INPROGRESS_TIMEOUT_S) exit
+    end do
+    if (present(errmsg)) errmsg = 'non-blocking communicator: collective still in progress after '// &
+      'the halo-layer wait (poll comm%async_error and retry, or use a blocking communicator)'
+  end subroutine settle_inprogress
+
+  elemental function align_up(x, m) result(y)
+    integer(int64), intent(in) :: x
+    integer,        intent(in) :: m
+    integer(int64) :: y
+    y = ((x + m - 1) / m) * m
+  end function align_up
+
+  logical function both_halves(d)
+    !! True when this process posts both halves of every send/recv pair —
+    !! MPI mode (peers are other processes) or a single-rank clique.
+    type(cartesian_decomp), intent(in) :: d
+    both_halves = d%comm_%my_rank() >= 0 .or. d%comm_%nranks() == 1
+  end function both_halves
+
+  integer function axis_mode(d, a)
+    !! The 3-case per-axis strategy.
+    type(cartesian_decomp), intent(in) :: d
+    integer,                intent(in) :: a
+    if (d%pdims(a) == 1) then
+      if (d%periodic(a)) then
+        axis_mode = AXIS_SELF
+      else
+        axis_mode = AXIS_NONE
+      end if
+    else if (a == 3) then
+      axis_mode = AXIS_DIRECT
+    else
+      axis_mode = AXIS_STAGED
+    end if
+  end function axis_mode
+
+  subroutine face_region(d, a, which, rlo, rhi)
+    !! Face bounds in 1-based local indices, FULL allocated extents on the
+    !! other two axes (corner propagation over the axis order).
+    type(cartesian_decomp), intent(in)  :: d
+    integer,                intent(in)  :: a, which
+    integer,                intent(out) :: rlo(3), rhi(3)
+    integer :: h, own
+    h   = d%halo(a)
+    own = d%hi(a) - d%lo(a) + 1
+    rlo = 1
+    rhi = d%shape
+    select case (which)
+    case (FACE_SL)
+      rlo(a) = h + 1
+      rhi(a) = 2*h
+    case (FACE_SH)
+      rlo(a) = own + 1
+      rhi(a) = own + h
+    case (FACE_RL)
+      rlo(a) = 1
+      rhi(a) = h
+    case (FACE_RH)
+      rlo(a) = d%shape(a) - h + 1
+      rhi(a) = d%shape(a)
+    end select
+  end subroutine face_region
+
+  subroutine face_desc(shp, rlo, rhi, w, hgt, dpt, off, rs, ps)
+    !! Kernel descriptor of a region of a (shp(1), shp(2), shp(3)) array:
+    !! extents in linearization order, 0-based element offset, strides —
+    !! with dimension collapse when the region is contiguous across the
+    !! leading dims (fewer div/mods, wide coalesced rows; §1.3 note).
+    integer,        intent(in)  :: shp(3), rlo(3), rhi(3)
+    integer(int64), intent(out) :: w, hgt, dpt, off, rs, ps
+    integer(int64) :: e1, e2, e3, s1, s12
+    e1  = rhi(1) - rlo(1) + 1
+    e2  = rhi(2) - rlo(2) + 1
+    e3  = rhi(3) - rlo(3) + 1
+    s1  = shp(1)
+    s12 = s1 * shp(2)
+    off = (rlo(1) - 1) + (rlo(2) - 1)*s1 + (rlo(3) - 1)*s12
+    if (e1 == s1 .and. e2 == shp(2)) then
+      ! contiguous 3D block -> one flat run
+      w  = e1 * e2 * e3
+      hgt = 1
+      dpt = 1
+      rs = w
+      ps = w
+    else if (e1 == s1) then
+      ! full leading extent -> collapse (1,2); rows step axis 3
+      w  = e1 * e2
+      hgt = e3
+      dpt = 1
+      rs = s12
+      ps = s12 * e3
+    else
+      w  = e1
+      hgt = e2
+      dpt = e3
+      rs = s1
+      ps = s12
+    end if
+  end subroutine face_desc
+
+  subroutine entry_checks(d, ushape, axis, a0, a1, stat, errmsg, origin)
+    !! Shared validation for every public update entry point.  With `origin`
+    !! (cut mode, 1.1): the field is allocated over ITS OWN box, whose local
+    !! element 1 is global origin(:); no shape relation is required here --
+    !! every rectangle of the call is checked against the box before the
+    !! first pass posts anything (the cut driver), so a field that does not
+    !! cover what the call moves is refused rather than addressed outside its
+    !! bounds.
+    type(cartesian_decomp), intent(in)  :: d
+    integer,                intent(in)  :: ushape(3)
+    integer, intent(in),  optional      :: axis
+    integer,                intent(out) :: a0, a1
+    integer,      intent(out), optional :: stat
+    character(*), intent(out), optional :: errmsg
+    integer, intent(in),  optional      :: origin(3)
+    a0 = 1
+    a1 = 3
+    if (.not. d%live_) then
+      call halo_fail(EDC_HALO_EDEAD, 'update_halos', &
+                     'decomp is not live (decomp_create first)', stat, errmsg)
+      return
+    end if
+    if (present(origin) .and. .not. d%explicit_cuts) then
+      call halo_fail(EDC_HALO_EINVAL, 'update_halos', &
+           'origin= is accepted on explicit-cut decompositions only in this release', &
+           stat, errmsg)
+      return
+    end if
+    if (present(origin)) then
+      if (any(ushape < 0)) then
+        call halo_fail(EDC_HALO_ESHAPE, 'update_halos', 'negative field extent', stat, errmsg)
+        return
+      end if
+    else if (d%explicit_cuts) then
+      ! cut mode: split (or periodic) axes must match exactly; an unsplit
+      ! axis's decomp extent is a CAPACITY (any array extent up to it)
+      do a0 = 1, 3
+        if (d%pdims(a0) > 1 .or. d%periodic(a0)) then
+          if (ushape(a0) /= d%shape(a0)) then
+            call halo_fail(EDC_HALO_ESHAPE, 'update_halos', &
+                 'field extent on a split axis does not match decomp%shape '// &
+                 '(allocation = owned +/- halo, clipped)', stat, errmsg)
+            return
+          end if
+        else if (ushape(a0) < 0 .or. ushape(a0) > d%shape(a0)) then
+          call halo_fail(EDC_HALO_ESHAPE, 'update_halos', &
+               'field extent on an unsplit axis exceeds the decomp capacity '// &
+               '(gdims on that axis)', stat, errmsg)
+          return
+        end if
+      end do
+      a0 = 1
+    else if (any(ushape /= d%shape)) then
+      call halo_fail(EDC_HALO_ESHAPE, 'update_halos', &
+           'field shape does not match decomp%shape (owned + 2*halo)', &
+           stat, errmsg)
+      return
+    end if
+    if (present(axis)) then
+      if (axis < 1 .or. axis > 3) then
+        call halo_fail(EDC_HALO_EINVAL, 'update_halos', 'axis must be 1..3', &
+                       stat, errmsg)
+        return
+      end if
+      a0 = axis
+      a1 = axis
+    end if
+    call halo_ok(stat, errmsg)
+  end subroutine entry_checks
+
+  subroutine blocking_guard(d, a0, a1, where, stat, errmsg)
+    !! A complete-per-call form touching a cross-rank axis is only
+    !! legal when this process posts both halves of every pair. Otherwise
+    !! a lone half-posted NCCL group would hang — refuse loudly instead.
+    type(cartesian_decomp), intent(in)  :: d
+    integer,                intent(in)  :: a0, a1
+    character(*),           intent(in)  :: where
+    integer,      intent(out), optional :: stat
+    character(*), intent(out), optional :: errmsg
+    integer :: a
+    if (group_depth /= 0) then
+      call halo_fail(EDC_HALO_EGROUP, where, &
+           'complete-per-call halo forms cannot run inside an open NCCL '// &
+           'group (deferred sends would reorder against unpacks)', &
+           stat, errmsg)
+      return
+    end if
+    if (both_halves(d)) then
+      call halo_ok(stat, errmsg)
+      return
+    end if
+    do a = a0, a1
+      if (d%pdims(a) > 1) then
+        if (d%explicit_cuts) then
+          call halo_fail(EDC_HALO_EGROUP, where, &
+               'explicit-cut decompositions need one rank per process '// &
+               '(create_from_mpi) or a single-rank clique', stat, errmsg)
+        else
+          call halo_fail(EDC_HALO_EGROUP, where, &
+               'single-process multi-rank decomposition: use the per-axis '// &
+               'update_halos_begin/end pattern inside begin_group/end_group '// &
+               '(see edc_halo module header)', stat, errmsg)
+        end if
+        return
+      end if
+    end do
+    call halo_ok(stat, errmsg)
+  end subroutine blocking_guard
+
+  subroutine begin_axis_guard(d, a, stat, errmsg)
+    !! Hang defense: a per-axis begin on a cross-rank axis in
+    !! single-process multi-rank mode posts only this rank's half — its
+    !! nested group must sit inside an OPEN user group.
+    type(cartesian_decomp), intent(in)  :: d
+    integer,                intent(in)  :: a
+    integer,      intent(out), optional :: stat
+    character(*), intent(out), optional :: errmsg
+    if (.not. both_halves(d) .and. d%pdims(a) > 1 .and. group_depth == 0) then
+      call halo_fail(EDC_HALO_EGROUP, 'update_halos_begin', &
+           'cross-rank axis outside an open group would hang: wrap the '// &
+           'per-rank begin calls in begin_group()/end_group()', stat, errmsg)
+      return
+    end if
+    call halo_ok(stat, errmsg)
+  end subroutine begin_axis_guard
+
+  subroutine pending_guard(d, a, stat, errmsg)
+    !! One exchange in flight per decomp: a second
+    !! DIRECT/STAGED begin on a decomp whose previous begun axis has not
+    !! been ended would reuse the workspace slots underneath deferred
+    !! sends and pack later axes from stale halos — refuse instead.
+    type(cartesian_decomp), intent(in)  :: d
+    integer,                intent(in)  :: a
+    integer,      intent(out), optional :: stat
+    character(*), intent(out), optional :: errmsg
+    if (d%pending_axis_ /= 0) then
+      call halo_fail(EDC_HALO_EGROUP, 'update_halos_begin', &
+           'a previous begin on this decomp has not been ended — one '// &
+           'direct/staged exchange may be in flight per decomp; call '// &
+           'update_halos_end for the begun axis first', stat, errmsg)
+      return
+    end if
+    call halo_ok(stat, errmsg)
+  end subroutine pending_guard
+
+  subroutine end_axis_guard(d, a, stat, errmsg)
+    !! Ordering defense: unpack of a staged axis must run after
+    !! the group has issued — an open group at end() means the unpack
+    !! would be enqueued BEFORE the deferred sends and read garbage.
+    type(cartesian_decomp), intent(in)  :: d
+    integer,                intent(in)  :: a
+    integer,      intent(out), optional :: stat
+    character(*), intent(out), optional :: errmsg
+    if (axis_mode(d, a) == AXIS_STAGED .and. group_depth /= 0) then
+      call halo_fail(EDC_HALO_EGROUP, 'update_halos_end', &
+           'called inside an open group: close the group (end_group) '// &
+           'before unpacking, or received halos would be stale', stat, errmsg)
+      return
+    end if
+    call halo_ok(stat, errmsg)
+  end subroutine end_axis_guard
+
+  ! ================= explicit-cut helpers (1.1) =================
+
+  subroutine fill_cuts(gdims, pd, cuts1, cuts2, cuts3, c1, c2, c3)
+    !! The three cut lists as given, an absent one replaced by the
+    !! block_range partition of that axis (cut(0) = 0, cut(c) = hi of block c).
+    integer, intent(in)           :: gdims(3), pd(3)
+    integer, intent(in), optional :: cuts1(0:), cuts2(0:), cuts3(0:)
+    integer, allocatable, intent(out) :: c1(:), c2(:), c3(:)
+    call one(1, cuts1, c1)
+    call one(2, cuts2, c2)
+    call one(3, cuts3, c3)
+  contains
+    subroutine one(a, cin, c)
+      integer, intent(in) :: a
+      integer, intent(in), optional :: cin(0:)
+      integer, allocatable, intent(out) :: c(:)
+      integer :: k, lo_, hi_
+      if (present(cin)) then
+        allocate(c(0:ubound(cin, 1)))
+        c(0:ubound(cin, 1)) = cin(0:ubound(cin, 1))
+      else
+        allocate(c(0:pd(a)))
+        c(0) = 0
+        do k = 1, pd(a)
+          call block_range(gdims(a), pd(a), k, lo_, hi_)
+          c(k) = hi_
+        end do
+      end if
+    end subroutine one
+  end subroutine fill_cuts
+
+  subroutine width_check(d, width, where, wd, stat, errmsg)
+    !! The per-call exchange width of a cut-mode update: absent = the halo
+    !! of each split axis (wd = -1); present = 1 <= width <= halo(a) on
+    !! every split axis (EDC_HALO_EWIDTH otherwise).
+    type(cartesian_decomp), intent(in)  :: d
+    integer, intent(in), optional       :: width
+    character(*),           intent(in)  :: where
+    integer,                intent(out) :: wd
+    integer,      intent(out), optional :: stat
+    character(*), intent(out), optional :: errmsg
+    integer :: a
+    wd = -1
+    if (.not. present(width)) then
+      call halo_ok(stat, errmsg)
+      return
+    end if
+    wd = width
+    if (width < 1) then
+      call halo_fail(EDC_HALO_EWIDTH, where, 'width must be >= 1', stat, errmsg)
+      return
+    end if
+    do a = 1, 3
+      if (d%pdims(a) > 1 .and. width > d%halo(a)) then
+        call halo_fail(EDC_HALO_EWIDTH, where, &
+             'width exceeds the decomposition halo on a split axis (the '// &
+             'allocation holds halo cells; exchange at most that many)', stat, errmsg)
+        return
+      end if
+    end do
+    call halo_ok(stat, errmsg)
+  end subroutine width_check
+
+  subroutine cut_faces_of(d, ush, uorg, a, width, reverse, slo, shi, slive, speer, &
+                          rlo, rhi, rlive, rpeer)
+    !! Both directions' send and receive rectangles (GLOBAL coordinates) of
+    !! one pass over axis `a`, with the peer per direction (-1 = nothing is
+    !! posted on that side).  Forward: send my owned face, receive into my
+    !! ghost; reverse: send my ghost, receive (ADD) into my owned face.
+    !! `uorg` = the global index of the field's local element 1 (d%alo unless
+    !! the caller passed origin=).
+    type(cartesian_decomp), intent(in)  :: d
+    integer,                intent(in)  :: ush(3), uorg(3), a, width
+    logical,                intent(in)  :: reverse
+    integer,                intent(out) :: slo(3,2), shi(3,2), rlo(3,2), rhi(3,2)
+    logical,                intent(out) :: slive(2), rlive(2)
+    integer,                intent(out) :: speer(2), rpeer(2)
+    integer :: dir, peer, pc(3), plo, phi, w
+    logical :: split(3)
+    w = width
+    if (w < 0) w = d%halo(a)
+    split = d%pdims > 1
+    do dir = 1, 2
+      slive(dir) = .false.
+      rlive(dir) = .false.
+      speer(dir) = -1
+      rpeer(dir) = -1
+      slo(:, dir) = 1
+      shi(:, dir) = 0
+      rlo(:, dir) = 1
+      rhi(:, dir) = 0
+      peer = d%neighbors(dir, a)
+      if (peer < 0) cycle
+      pc = d%coords
+      pc(a) = pc(a) + merge(-1, 1, dir == 1)
+      select case (a)
+      case (1); call cut_block(d%cuts1_, pc(1), plo, phi)
+      case (2); call cut_block(d%cuts2_, pc(2), plo, phi)
+      case (3); call cut_block(d%cuts3_, pc(3), plo, phi)
+      end select
+      call cut_face(d%lo, d%hi, d%alo, d%ahi, d%xlo_, d%xhi_, ush, split, a, dir, w, &
+                    .not. reverse, plo, phi, slo(:, dir), shi(:, dir), slive(dir), uorg)
+      call cut_face(d%lo, d%hi, d%alo, d%ahi, d%xlo_, d%xhi_, ush, split, a, dir, w, &
+                    reverse, plo, phi, rlo(:, dir), rhi(:, dir), rlive(dir), uorg)
+      if (slive(dir)) speer(dir) = peer
+      if (rlive(dir)) rpeer(dir) = peer
+    end do
+  end subroutine cut_faces_of
+
+  subroutine local_desc(ush, uorg, glo, ghi, w, hgt, dpt, off, rs, ps)
+    !! Kernel descriptor of a GLOBAL rectangle of an array of local shape
+    !! `ush` whose local index 1 is global `uorg`.
+    integer,                intent(in)  :: ush(3), uorg(3), glo(3), ghi(3)
+    integer(int64),         intent(out) :: w, hgt, dpt, off, rs, ps
+    integer :: rlo(3), rhi(3)
+    rlo = glo - uorg + 1
+    rhi = ghi - uorg + 1
+    call face_desc(ush, rlo, rhi, w, hgt, dpt, off, rs, ps)
+  end subroutine local_desc
+
+  logical function rect_inside(glo, ghi, ush, uorg)
+    !! Is the GLOBAL rectangle [glo, ghi] inside the field [uorg, uorg+ush-1]?
+    integer, intent(in) :: glo(3), ghi(3), ush(3), uorg(3)
+    rect_inside = all(glo >= uorg) .and. all(ghi <= uorg + ush - 1)
+  end function rect_inside
+
+  subroutine ensure_work_kind(d, kind, stat, errmsg)
+    !! The 4-slot workspace of one datatype, allocated once (device set).
+    type(cartesian_decomp), intent(inout)  :: d
+    integer,                intent(in)     :: kind
+    integer,      intent(out), optional    :: stat
+    character(*), intent(out), optional    :: errmsg
+    integer :: istat
+    integer(int64) :: n
+    istat = 0
+    if (kind < 1 .or. kind > 6) then
+      call halo_fail(EDC_HALO_EINVAL, 'decomp_prealloc', 'unknown halo kind (HALO_KIND_*)', &
+                     stat, errmsg)
+      return
+    end if
+    n = 4 * align_up(d%slot_elems_, KIND_ALIGN(kind))
+    select case (kind)
+    case (HALO_KIND_R8)
+      if (.not. allocated(d%work_r8)) allocate(d%work_r8(n), stat=istat)
+    case (HALO_KIND_R4)
+      if (.not. allocated(d%work_r4)) allocate(d%work_r4(n), stat=istat)
+    case (HALO_KIND_C8)
+      if (.not. allocated(d%work_c8)) allocate(d%work_c8(n), stat=istat)
+    case (HALO_KIND_C4)
+      if (.not. allocated(d%work_c4)) allocate(d%work_c4(n), stat=istat)
+    case (HALO_KIND_I4)
+      if (.not. allocated(d%work_i4)) allocate(d%work_i4(n), stat=istat)
+    case (HALO_KIND_I8)
+      if (.not. allocated(d%work_i8)) allocate(d%work_i8(n), stat=istat)
+    end select
+    if (istat /= 0) then
+      call halo_fail(EDC_HALO_EALLOC, 'update_halos', &
+                     'device workspace allocation failed', stat, errmsg)
+      return
+    end if
+    call ensure_digest_scratch(d, stat, errmsg)
+  end subroutine ensure_work_kind
+
+  subroutine decomp_prealloc(decomp, kind, stat, errmsg)
+    !! Allocate the halo workspace of one datatype NOW (at init) instead of
+    !! lazily on the first exchange, so an application that must not
+    !! allocate device memory mid-run (nvfortran 26.3 allocator hazards,
+    !! allocate-once disciplines) can seal its device state after this call.
+    !! Idempotent.  Any decomposition, any kind (HALO_KIND_*).
+    type(cartesian_decomp), intent(inout)  :: decomp
+    integer,                intent(in)     :: kind
+    integer,      intent(out), optional    :: stat
+    character(*), intent(out), optional    :: errmsg
+    integer :: istat
+    if (.not. decomp%live_) then
+      call halo_fail(EDC_HALO_EDEAD, 'decomp_prealloc', 'decomp is not live', stat, errmsg)
+      return
+    end if
+    istat = cudaSetDevice(decomp%comm_%device(decomp%rank_))
+    call check_cuda(istat, 'decomp_prealloc/cudaSetDevice', decomp%rank_, stat, errmsg)
+    if (istat /= cudaSuccess) return
+    call ensure_work_kind(decomp, kind, stat, errmsg)
+  end subroutine decomp_prealloc
+
+  pure function decomp_neighbor(decomp, di, dj, dk) result(r)
+    !! The rank at process-grid offset (di, dj, dk) from this rank, -1 off
+    !! the grid (periodic axes wrap).  Diagonal offsets included, so a
+    !! consumer can name every peer of a corner-complete exchange.
+    type(cartesian_decomp), intent(in) :: decomp
+    integer,                intent(in) :: di, dj, dk
+    integer :: r, c(3), off(3), a
+    r = -1
+    if (.not. decomp%live_) return
+    off = [di, dj, dk]
+    c = decomp%coords
+    do a = 1, 3
+      c(a) = c(a) + off(a)
+      if (c(a) < 1 .or. c(a) > decomp%pdims(a)) then
+        if (.not. decomp%periodic(a)) return
+        c(a) = modulo(c(a) - 1, decomp%pdims(a)) + 1
+      end if
+    end do
+    r = rank_from_coords(decomp%pdims, c)
+  end function decomp_neighbor
+
+  ! ============ in-band integrity + neighbour buffer exchange (1.1) ============
+
+  subroutine ensure_digest_scratch(d, stat, errmsg)
+    !! The digest accumulators and verdicts (HALO_MAX_PAIRS of each) and the
+    !! latch (HALO_LATCH_WORDS, zeroed here), allocated with the first typed
+    !! workspace (so decomp_prealloc covers them) or on the first
+    !! integrity-verified exchange_buffers call.  Device already set.
+    type(cartesian_decomp), intent(inout) :: d
+    integer,      intent(out), optional   :: stat
+    character(*), intent(out), optional   :: errmsg
+    integer :: istat
+    if (allocated(d%dig_acc_)) then
+      call halo_ok(stat, errmsg)
+      return
+    end if
+    allocate(d%dig_acc_(HALO_MAX_PAIRS), d%dig_bad_(HALO_MAX_PAIRS), &
+             d%dig_lat_(HALO_LATCH_WORDS), stat=istat)
+    if (istat /= 0) then
+      call halo_fail(EDC_HALO_EALLOC, 'halo integrity', &
+                     'device digest scratch allocation failed', stat, errmsg)
+      return
+    end if
+    d%dig_acc_ = 0_int64
+    d%dig_bad_ = 0
+    d%dig_lat_ = 0
+    call halo_ok(stat, errmsg)
+  end subroutine ensure_digest_scratch
+
+  subroutine integrity_due(d, integrity, where, due, stat, errmsg)
+    !! Resolve the effective cadence (the integrity= keyword, else the decomp's
+    !! default) and step the phase counter ONCE -- on every call, before any
+    !! early return, in SPMD program order -- so both ends of every pair make
+    !! the same choice on the same call.
+    type(cartesian_decomp), intent(inout) :: d
+    integer, intent(in), optional         :: integrity
+    character(*),           intent(in)    :: where
+    logical,                intent(out)   :: due
+    integer,      intent(out), optional   :: stat
+    character(*), intent(out), optional   :: errmsg
+    integer :: mode
+    due = .false.
+    mode = d%integrity_
+    if (present(integrity)) mode = integrity
+    if (mode < 0) then
+      call halo_fail(EDC_HALO_EINVAL, where, &
+           'integrity must be HALO_INTEGRITY_OFF (0), HALO_INTEGRITY_EVERY (1) or '// &
+           'n >= 2 (verify one call in n)', stat, errmsg)
+      return
+    end if
+    call cadence_step(mode, d%dig_phase_, due)
+    call halo_ok(stat, errmsg)
+  end subroutine integrity_due
+
+  subroutine verdict_mode(d, verdict, where, vdev, stat, errmsg)
+    !! Resolve where this call takes its verdict: the verdict= keyword, else
+    !! the decomp's default.  vdev = .true. for HALO_VERDICT_DEVICE.
+    type(cartesian_decomp), intent(in)    :: d
+    integer, intent(in), optional         :: verdict
+    character(*),           intent(in)    :: where
+    logical,                intent(out)   :: vdev
+    integer,      intent(out), optional   :: stat
+    character(*), intent(out), optional   :: errmsg
+    integer :: v
+    vdev = .false.
+    v = d%verdict_
+    if (present(verdict)) v = verdict
+    if (v /= HALO_VERDICT_HOST .and. v /= HALO_VERDICT_DEVICE) then
+      call halo_fail(EDC_HALO_EINVAL, where, &
+           'verdict must be HALO_VERDICT_HOST (0) or HALO_VERDICT_DEVICE (1)', stat, errmsg)
+      return
+    end if
+    vdev = (v == HALO_VERDICT_DEVICE)
+    call halo_ok(stat, errmsg)
+  end subroutine verdict_mode
+
+  subroutine dig_verdict(d, n, bad, strm, stat, errmsg)
+    !! The receiver's verdicts back to the host (HALO_VERDICT_HOST).  The
+    !! exchange SYNCHRONISES the calling thread with `strm` here, with no bound
+    !! on the wait: the refusal is a host decision, taken before anything is
+    !! unpacked.  HALO_VERDICT_DEVICE never comes here.
+    type(cartesian_decomp), intent(in)    :: d
+    integer,                intent(in)    :: n
+    integer(int32),         intent(out)   :: bad(n)
+    integer(cuda_stream_kind), intent(in) :: strm
+    integer,      intent(out), optional   :: stat
+    character(*), intent(out), optional   :: errmsg
+    integer :: istat
+    istat = cudaMemcpyAsync(bad, d%dig_bad_, n, cudaMemcpyDeviceToHost, strm)
+    if (istat == cudaSuccess) istat = cudaStreamSynchronize(strm)
+    call check_cuda(istat, 'halo integrity/verdict readback', d%rank_, stat, errmsg)
+  end subroutine dig_verdict
+
+  subroutine disarm_injector(d)
+    type(cartesian_decomp), intent(inout) :: d
+    d%inj_slot_ = 0
+    d%inj_word_ = 0
+    d%inj_bit_  = 0
+  end subroutine disarm_injector
+
+  subroutine decomp_set_integrity(decomp, mode, stat, errmsg, verdict)
+    !! The decomp's DEFAULT integrity cadence for update_halos,
+    !! update_halos_reduce and exchange_buffers (the per-call integrity=
+    !! keyword overrides it): HALO_INTEGRITY_OFF (0, the 1.0 wire format),
+    !! HALO_INTEGRITY_EVERY (1), or n >= 2 = verify one call in n.  Resets the
+    !! phase.  `verdict` sets the decomp's default verdict mode
+    !! (HALO_VERDICT_HOST / HALO_VERDICT_DEVICE; the per-call verdict= keyword
+    !! overrides it); omitted, the current default is kept.  Explicit-cut
+    !! decompositions only: the block_range engine's messages carry no
+    !! trailer in this release, and a setting that read as on but was off
+    !! would be worse than none.
+    type(cartesian_decomp), intent(inout) :: decomp
+    integer,                intent(in)    :: mode
+    integer,      intent(out), optional   :: stat
+    character(*), intent(out), optional   :: errmsg
+    integer,      intent(in),  optional   :: verdict
+    if (.not. decomp%live_) then
+      call halo_fail(EDC_HALO_EDEAD, 'decomp_set_integrity', 'decomp is not live', stat, errmsg)
+      return
+    end if
+    if (.not. decomp%explicit_cuts) then
+      call halo_fail(EDC_HALO_EINVAL, 'decomp_set_integrity', &
+           'integrity trailers are carried by explicit-cut decompositions only in this release', &
+           stat, errmsg)
+      return
+    end if
+    if (mode < 0) then
+      call halo_fail(EDC_HALO_EINVAL, 'decomp_set_integrity', &
+           'mode must be HALO_INTEGRITY_OFF (0), HALO_INTEGRITY_EVERY (1) or n >= 2', stat, errmsg)
+      return
+    end if
+    if (present(verdict)) then
+      if (verdict /= HALO_VERDICT_HOST .and. verdict /= HALO_VERDICT_DEVICE) then
+        call halo_fail(EDC_HALO_EINVAL, 'decomp_set_integrity', &
+             'verdict must be HALO_VERDICT_HOST (0) or HALO_VERDICT_DEVICE (1)', stat, errmsg)
+        return
+      end if
+      decomp%verdict_ = verdict
+    end if
+    decomp%integrity_ = mode
+    decomp%dig_phase_ = 0
+    call halo_ok(stat, errmsg)
+  end subroutine decomp_set_integrity
+
+  subroutine decomp_integrity_check(decomp, refused, stat, errmsg, stream)
+    !! Collect the device-side verdicts (HALO_VERDICT_DEVICE): `refused` is the
+    !! number of messages this rank refused since the previous check, and a
+    !! nonzero count is EDC_HALO_EDIGEST with the particulars of the first one
+    !! (corrupted or relayed from a refusal, the sending rank, the receive
+    !! slot, the exchange-call number).  The latch is cleared by the check
+    !! that reports it.  This is the synchronisation point the device verdict
+    !! moves out of the exchange calls: it waits for the decomp's stream (or
+    !! `stream`, if the exchanges were issued on another one) to drain, so
+    !! call it where the application synchronises anyway -- or after its own
+    !! bounded wait, when the wait must be bounded.  Refused faces were not
+    !! unpacked; a refused exchange_buffers column was left as received and
+    !! must not be used.  A refusal is receiver-local: fold stat across the
+    !! ranks before acting on it.  Zero and no error on a decomp that never
+    !! ran a verified exchange.
+    type(cartesian_decomp), intent(inout) :: decomp
+    integer(int64),         intent(out)   :: refused
+    integer,      intent(out), optional   :: stat
+    character(*), intent(out), optional   :: errmsg
+    integer(cuda_stream_kind), intent(in), optional :: stream
+    integer(int32) :: h(HALO_LATCH_WORDS)
+    integer :: istat
+    integer(cuda_stream_kind) :: strm
+    character(256) :: msg
+    character(48)  :: what
+    refused = 0_int64
+    if (.not. decomp%live_) then
+      call halo_fail(EDC_HALO_EDEAD, 'decomp_integrity_check', 'decomp is not live', stat, errmsg)
+      return
+    end if
+    if (.not. allocated(decomp%dig_lat_)) then
+      call halo_ok(stat, errmsg)
+      return
+    end if
+    istat = cudaSetDevice(decomp%comm_%device(decomp%rank_))
+    call check_cuda(istat, 'decomp_integrity_check/cudaSetDevice', decomp%rank_, stat, errmsg)
+    if (istat /= cudaSuccess) return
+    strm = decomp%comm_%stream(decomp%rank_)
+    if (present(stream)) strm = stream
+    h = 0
+    istat = cudaMemcpyAsync(h, decomp%dig_lat_, HALO_LATCH_WORDS, cudaMemcpyDeviceToHost, strm)
+    if (istat == cudaSuccess) istat = cudaStreamSynchronize(strm)
+    call check_cuda(istat, 'decomp_integrity_check/latch readback', decomp%rank_, stat, errmsg)
+    if (istat /= cudaSuccess) return
+    refused = int(h(LAT_COUNT), int64)
+    if (refused == 0_int64) then
+      call halo_ok(stat, errmsg)
+      return
+    end if
+    ! the stream is drained and nothing of this decomp is in flight: clear the sticky words
+    decomp%dig_lat_(LAT_COUNT:LAT_CALL) = 0
+    what = 'corrupted in transit or from the wrong peer'
+    if (h(LAT_KIND) == 2) what = 'relayed by a neighbour that had refused a face'
+    write(msg, '(i0,a,a,a,i0,a,i0,a,i0,a)') refused, &
+         ' message(s) refused by the device-side verdict since the last check; the first: ', &
+         trim(what), ', from rank ', h(LAT_PEER), ' (receive slot ', h(LAT_SLOT), &
+         ', exchange call ', h(LAT_CALL), '); refused faces were not unpacked'
+    call halo_fail(EDC_HALO_EDIGEST, 'decomp_integrity_check', trim(msg), stat, errmsg)
+  end subroutine decomp_integrity_check
+
+  subroutine decomp_workspace(decomp, kind, addr, nbytes)
+    !! The device address and size of the decomp's workspace of one kind (0, 0 when
+    !! not allocated), for a consumer that keeps a manifest of its live device ranges
+    !! (an allocate-once discipline that must also cover what edc allocates on its
+    !! behalf).  The address is the integer transfer of the c_devptr, as such
+    !! manifests record it; nothing here is dereferenced.
+    type(cartesian_decomp), intent(in)  :: decomp
+    integer,                intent(in)  :: kind
+    integer(int64),         intent(out) :: addr, nbytes
+    addr = 0_int64
+    nbytes = 0_int64
+    if (.not. decomp%live_) return
+    select case (kind)
+    case (HALO_KIND_R8)
+      if (allocated(decomp%work_r8)) then
+        addr = transfer(c_devloc(decomp%work_r8), 0_int64); nbytes = 8_int64 * size(decomp%work_r8, kind=int64)
+      end if
+    case (HALO_KIND_R4)
+      if (allocated(decomp%work_r4)) then
+        addr = transfer(c_devloc(decomp%work_r4), 0_int64); nbytes = 4_int64 * size(decomp%work_r4, kind=int64)
+      end if
+    case (HALO_KIND_C8)
+      if (allocated(decomp%work_c8)) then
+        addr = transfer(c_devloc(decomp%work_c8), 0_int64); nbytes = 16_int64 * size(decomp%work_c8, kind=int64)
+      end if
+    case (HALO_KIND_C4)
+      if (allocated(decomp%work_c4)) then
+        addr = transfer(c_devloc(decomp%work_c4), 0_int64); nbytes = 8_int64 * size(decomp%work_c4, kind=int64)
+      end if
+    case (HALO_KIND_I4)
+      if (allocated(decomp%work_i4)) then
+        addr = transfer(c_devloc(decomp%work_i4), 0_int64); nbytes = 4_int64 * size(decomp%work_i4, kind=int64)
+      end if
+    case (HALO_KIND_I8)
+      if (allocated(decomp%work_i8)) then
+        addr = transfer(c_devloc(decomp%work_i8), 0_int64); nbytes = 8_int64 * size(decomp%work_i8, kind=int64)
+      end if
+    end select
+  end subroutine decomp_workspace
+
+  subroutine decomp_stats(decomp, msgs, bytes, digests, calls)
+    !! Traffic counters since create / decomp_reset_stats: messages this rank
+    !! sent, payload + trailer bytes it sent, messages it sent with a digest,
+    !! and exchange calls (update_halos, update_halos_reduce, exchange_buffers,
+    !! counted whether or not anything was live).  int64 by design: a wrapped
+    !! byte counter in a report is a wrong number, not a missing one.
+    type(cartesian_decomp), intent(in)  :: decomp
+    integer(int64),         intent(out) :: msgs, bytes, digests, calls
+    msgs    = decomp%n_msg_
+    bytes   = decomp%n_bytes_
+    digests = decomp%n_dig_
+    calls   = decomp%n_calls_
+  end subroutine decomp_stats
+
+  subroutine decomp_reset_stats(decomp)
+    type(cartesian_decomp), intent(inout) :: decomp
+    decomp%n_msg_   = 0_int64
+    decomp%n_bytes_ = 0_int64
+    decomp%n_dig_   = 0_int64
+    decomp%n_calls_ = 0_int64
+  end subroutine decomp_reset_stats
+
+  subroutine halo_inject_corruption(decomp, slot, word, bit)
+    !! TEST HOOK, and nothing else: arm a ONE-SHOT bit flip in a send message
+    !! of this rank's next integrity-verified exchange -- word `word` (1-based,
+    !! payload or trailer), bit `bit`, applied AFTER the trailer is written,
+    !! i.e. exactly what a transit corruption looks like.  `slot` names the
+    !! send slot: an exchange_buffers pair slot, or 1 (low side) / 2 (high
+    !! side) for the first pass of update_halos / update_halos_reduce that has
+    !! that side live.  Disarmed by the next exchange call whether or not it
+    !! fired.  It exists because an integrity check that has never been
+    !! observed to FAIL is not evidence: t82 proves pack, hash, trailer,
+    !! transport, re-hash, compare and refusal end to end over NCCL, and a
+    !! consumer's own gate can do the same.
+    type(cartesian_decomp), intent(inout) :: decomp
+    integer,                intent(in)    :: slot, word, bit
+    decomp%inj_slot_ = slot
+    decomp%inj_word_ = word
+    decomp%inj_bit_  = bit
+  end subroutine halo_inject_corruption
+
+  pure logical function peer_is_neighbor(d, p)
+    !! -1 (skip), or a rank in this rank's 26-neighbour set; never myself.
+    type(cartesian_decomp), intent(in) :: d
+    integer,                intent(in) :: p
+    integer :: di, dj, dk
+    peer_is_neighbor = .false.
+    if (p == -1) then
+      peer_is_neighbor = .true.
+      return
+    end if
+    if (p < 0 .or. p == d%rank_) return
+    do dk = -1, 1
+      do dj = -1, 1
+        do di = -1, 1
+          if (di == 0 .and. dj == 0 .and. dk == 0) cycle
+          if (decomp_neighbor(d, di, dj, dk) == p) then
+            peer_is_neighbor = .true.
+            return
+          end if
+        end do
+      end do
+    end do
+  end function peer_is_neighbor
+
+  logical function bufx_shape_ok(npair, ldb, stat, errmsg)
+    integer,      intent(in)            :: npair, ldb
+    integer,      intent(out), optional :: stat
+    character(*), intent(out), optional :: errmsg
+    character(160) :: msg
+    bufx_shape_ok = .true.
+    if (npair < 1 .or. npair > HALO_MAX_PAIRS .or. ldb < 1) then
+      bufx_shape_ok = .false.
+      write(msg, '(a,i0,a,i0,a,i0)') 'needs 1 <= npair <= ', HALO_MAX_PAIRS, &
+           ' and ldb >= 1; got npair=', npair, ' ldb=', ldb
+      call halo_fail(EDC_HALO_EBUF, 'exchange_buffers', trim(msg), stat, errmsg)
+      return
+    end if
+    call halo_ok(stat, errmsg)
+  end function bufx_shape_ok
+
+  subroutine exchange_buffers_r4(decomp, npair, peer_send, nw_send, peer_recv, nw_recv, &
+                                 sbuf, rbuf, ldb, integrity, stream, stat, errmsg, verdict)
+    !! Caller-packed neighbour buffer exchange, real(4) columns: the bits move
+    !! exactly, through an integer(4) view of the caller's own memory (no
+    !! copy, no conversion).  Contract: see exch_core.
+    type(cartesian_decomp), intent(inout) :: decomp
+    integer,                intent(in)    :: npair, ldb
+    integer,                intent(in)    :: peer_send(npair), nw_send(npair)
+    integer,                intent(in)    :: peer_recv(npair), nw_recv(npair)
+    real(real32), device, target, intent(inout) :: sbuf(ldb, npair)
+    real(real32), device, target, intent(inout) :: rbuf(ldb, npair)
+    integer,      intent(in),  optional   :: integrity
+    integer(cuda_stream_kind), intent(in), optional :: stream
+    integer,      intent(out), optional   :: stat
+    character(*), intent(out), optional   :: errmsg
+    integer,      intent(in),  optional   :: verdict
+    integer(int32), device, pointer :: sbi(:,:), rbi(:,:)
+    if (.not. bufx_shape_ok(npair, ldb, stat, errmsg)) return
+    call c_f_pointer(c_devloc(sbuf(1,1)), sbi, [ldb, npair])
+    call c_f_pointer(c_devloc(rbuf(1,1)), rbi, [ldb, npair])
+    call exch_core(decomp, npair, peer_send, nw_send, peer_recv, nw_recv, sbi, rbi, ldb, &
+                   'real(4)', integrity, verdict, stream, stat, errmsg)
+    nullify(sbi, rbi)
+  end subroutine exchange_buffers_r4
+
+  subroutine exchange_buffers_i4(decomp, npair, peer_send, nw_send, peer_recv, nw_recv, &
+                                 sbuf, rbuf, ldb, integrity, stream, stat, errmsg, verdict)
+    !! Caller-packed neighbour buffer exchange, integer(4) columns.  Contract:
+    !! see exch_core.
+    type(cartesian_decomp), intent(inout) :: decomp
+    integer,                intent(in)    :: npair, ldb
+    integer,                intent(in)    :: peer_send(npair), nw_send(npair)
+    integer,                intent(in)    :: peer_recv(npair), nw_recv(npair)
+    integer(int32), device, intent(inout) :: sbuf(ldb, npair)
+    integer(int32), device, intent(inout) :: rbuf(ldb, npair)
+    integer,      intent(in),  optional   :: integrity
+    integer(cuda_stream_kind), intent(in), optional :: stream
+    integer,      intent(out), optional   :: stat
+    character(*), intent(out), optional   :: errmsg
+    integer,      intent(in),  optional   :: verdict
+    if (.not. bufx_shape_ok(npair, ldb, stat, errmsg)) return
+    call exch_core(decomp, npair, peer_send, nw_send, peer_recv, nw_recv, sbuf, rbuf, ldb, &
+                   'integer(4)', integrity, verdict, stream, stat, errmsg)
+  end subroutine exchange_buffers_i4
+
+  subroutine exch_core(d, npair, peer_send, nw_send, peer_recv, nw_recv, sb, rb, ldb, &
+                       kindtag, integrity, verdict, stream, stat, errmsg)
+    !! The caller-packed exchange.  Slot i sends the first nw_send(i) words of
+    !! column sb(:, i) to peer_send(i) and receives nw_recv(i) words from
+    !! peer_recv(i) into rb(:, i).  peer = -1 skips that side, on BOTH ends of
+    !! the pair (the symmetric zero-skip); a live slot with a zero count is
+    !! refused, because that is how a one-sided skip mis-pairs a pair silently.
+    !! Every peer is a process-grid neighbour (decomp_neighbor, diagonals
+    !! included), at most one live send and one live recv per peer, ONE group,
+    !! peers in ascending rank order with send then recv per peer -- the
+    !! posting order IS the protocol (NCCL has no tags), so both ends derive
+    !! it from the same rule.  With integrity on, every live send column gets
+    !! its trailer (columns must hold nw + HALO_TRAILER_WORDS at every
+    !! cadence) and every live receive is verified after the group closes;
+    !! NO unpack -- the columns are the caller's.  All work is enqueued on the
+    !! decomp's stream (or `stream`).  Under the host verdict a verified call
+    !! synchronises with it and a refused column is this call's
+    !! EDC_HALO_EDIGEST; under the device verdict the call returns without
+    !! waiting, a refused column is left as received and recorded in the
+    !! latch, and decomp_integrity_check reports it -- the caller must
+    !! collect before anything derived from the columns leaves the process.
+    type(cartesian_decomp), intent(inout) :: d
+    integer,                intent(in)    :: npair, ldb
+    integer,                intent(in)    :: peer_send(npair), nw_send(npair)
+    integer,                intent(in)    :: peer_recv(npair), nw_recv(npair)
+    integer(int32), device, intent(inout) :: sb(ldb, npair)
+    integer(int32), device, intent(inout) :: rb(ldb, npair)
+    character(*),           intent(in)    :: kindtag
+    integer,      intent(in),  optional   :: integrity
+    integer,      intent(in),  optional   :: verdict
+    integer(cuda_stream_kind), intent(in), optional :: stream
+    integer,      intent(out), optional   :: stat
+    character(*), intent(out), optional   :: errmsg
+    integer :: i, k, me, istat, trail, nplist, si, ri, p, callno
+    integer :: plist(2*npair), sidx(2*npair), ridx(2*npair)
+    integer(int32) :: bad(npair)
+    integer(int64) :: off, nw
+    logical :: due, dupsend, duprecv, vdev, first
+    integer(cuda_stream_kind) :: strm
+    character(256) :: msg
+
+    if (.not. d%live_) then
+      call halo_fail(EDC_HALO_EDEAD, 'exchange_buffers', &
+                     'decomp is not live (decomp_create first)', stat, errmsg)
+      return
+    end if
+    if (group_depth /= 0) then
+      call halo_fail(EDC_HALO_EGROUP, 'exchange_buffers', &
+                     'cannot run inside an open NCCL group (it opens its own)', stat, errmsg)
+      return
+    end if
+    if (.not. both_halves(d)) then
+      call halo_fail(EDC_HALO_EGROUP, 'exchange_buffers', &
+                     'needs one rank per process (MPI mode) or a single-rank clique', stat, errmsg)
+      return
+    end if
+    me = d%rank_
+    ! ---- the caller contract: every one of these is otherwise SILENT ----
+    do i = 1, npair
+      if (.not. peer_is_neighbor(d, peer_send(i))) then
+        write(msg, '(a,i0,a,i0,a,i0,a)') 'send slot ', i, ' names peer ', peer_send(i), &
+             ' which is not -1 or a process-grid neighbour of rank ', me, ' (decomp_neighbor)'
+        call halo_fail(EDC_HALO_EPEER, 'exchange_buffers', trim(msg), stat, errmsg)
+        return
+      end if
+      if (.not. peer_is_neighbor(d, peer_recv(i))) then
+        write(msg, '(a,i0,a,i0,a,i0,a)') 'recv slot ', i, ' names peer ', peer_recv(i), &
+             ' which is not -1 or a process-grid neighbour of rank ', me, ' (decomp_neighbor)'
+        call halo_fail(EDC_HALO_EPEER, 'exchange_buffers', trim(msg), stat, errmsg)
+        return
+      end if
+      if (peer_send(i) >= 0 .and. nw_send(i) < 1) then
+        write(msg, '(a,i0,a,i0,a)') 'send slot ', i, ' is live (peer ', peer_send(i), &
+             ') but carries 0 words; a skip is peer = -1 on BOTH ends, never a zero count'
+        call halo_fail(EDC_HALO_EBUF, 'exchange_buffers', trim(msg), stat, errmsg)
+        return
+      end if
+      if (peer_recv(i) >= 0 .and. nw_recv(i) < 1) then
+        write(msg, '(a,i0,a,i0,a)') 'recv slot ', i, ' is live (peer ', peer_recv(i), &
+             ') but expects 0 words; a skip is peer = -1 on BOTH ends, never a zero count'
+        call halo_fail(EDC_HALO_EBUF, 'exchange_buffers', trim(msg), stat, errmsg)
+        return
+      end if
+      if (peer_send(i) >= 0 .and. nw_send(i) + HALO_TRAILER_WORDS > ldb) then
+        write(msg, '(a,i0,a,i0,a,i0,a)') 'send slot ', i, ' needs ', &
+             nw_send(i) + HALO_TRAILER_WORDS, ' words (payload + the integrity trailer) but ldb=', &
+             ldb, '; size columns nw + HALO_TRAILER_WORDS at every cadence'
+        call halo_fail(EDC_HALO_EBUF, 'exchange_buffers', trim(msg), stat, errmsg)
+        return
+      end if
+      if (peer_recv(i) >= 0 .and. nw_recv(i) + HALO_TRAILER_WORDS > ldb) then
+        write(msg, '(a,i0,a,i0,a,i0,a)') 'recv slot ', i, ' needs ', &
+             nw_recv(i) + HALO_TRAILER_WORDS, ' words (payload + the integrity trailer) but ldb=', &
+             ldb, '; size columns nw + HALO_TRAILER_WORDS at every cadence'
+        call halo_fail(EDC_HALO_EBUF, 'exchange_buffers', trim(msg), stat, errmsg)
+        return
+      end if
+    end do
+    call buf_peer_order(npair, peer_send, peer_recv, plist, nplist, sidx, ridx, dupsend, duprecv)
+    if (dupsend .or. duprecv) then
+      call halo_fail(EDC_HALO_EBUF, 'exchange_buffers', &
+           'two live slots name the same peer (send or recv); NCCL matches same-pair '// &
+           'messages by posting order alone -- concatenate them into one column', stat, errmsg)
+      return
+    end if
+    ! ---- the cadence phase advances on EVERY call, before any early return ----
+    call integrity_due(d, integrity, 'exchange_buffers', due, stat, errmsg)
+    if (failed(stat)) return
+    call verdict_mode(d, verdict, 'exchange_buffers', vdev, stat, errmsg)
+    if (failed(stat)) return
+    d%n_calls_ = d%n_calls_ + 1_int64
+    callno = int(iand(d%n_calls_, 2147483647_int64))
+    trail = 0
+    if (due) trail = HALO_TRAILER_WORDS
+    if (nplist == 0) then                       ! nothing live on either side
+      call disarm_injector(d)
+      call halo_ok(stat, errmsg)
+      return
+    end if
+    istat = cudaSetDevice(d%comm_%device(me))
+    call check_cuda(istat, 'exchange_buffers/cudaSetDevice', me, stat, errmsg)
+    if (istat /= cudaSuccess) return
+    strm = d%comm_%stream(me)
+    if (present(stream)) strm = stream
+    if (due) then
+      call ensure_digest_scratch(d, stat, errmsg)
+      if (failed(stat)) return
+      first = .true.                              ! the first digest kernel clears the latch's taint flag
+      ! ---- hash + trailer on each live send column, before the group ----
+      do k = 1, nplist
+        si = sidx(k)
+        if (si == 0) cycle
+        off = int(si - 1, int64) * int(ldb, int64)
+        nw  = int(nw_send(si), int64)
+        call dig_seal(sb, off, nw, HALO_TRAILER_WORDS, d%dig_acc_, si, &
+                      pair_tag(me, peer_send(si)), DIG_TAINT_NO, d%dig_lat_, first, &
+                      strm, stat, errmsg)
+        if (failed(stat)) return
+        first = .false.
+        if (d%inj_slot_ == si .and. d%inj_word_ >= 1 .and. d%inj_word_ <= ldb) then
+          ! TEST HOOK (halo_inject_corruption): corrupt AFTER the trailer, one-shot
+          call dig_flip_bit(sb, off, int(d%inj_word_, int64), d%inj_bit_, strm, stat, errmsg)
+          call disarm_injector(d)
+          if (failed(stat)) return
+        end if
+      end do
+    end if
+    call disarm_injector(d)                     ! never survives to a later exchange
+    ! ---- ONE group: send then recv per peer, peers ascending ----
+    call begin_group(stat, errmsg)
+    if (failed(stat)) return
+    do k = 1, nplist
+      p  = plist(k)
+      si = sidx(k)
+      ri = ridx(k)
+      if (si /= 0) then
+        call send(d%comm_, me, sb(1:nw_send(si) + trail, si), peer=p, stream=strm, &
+                  stat=stat, errmsg=errmsg)
+        if (failed(stat)) then
+          call end_group()
+          return
+        end if
+        d%n_msg_   = d%n_msg_ + 1_int64
+        d%n_bytes_ = d%n_bytes_ + 4_int64 * int(nw_send(si) + trail, int64)
+        if (due) d%n_dig_ = d%n_dig_ + 1_int64
+      end if
+      if (ri /= 0) then
+        call recv(d%comm_, me, rb(1:nw_recv(ri) + trail, ri), peer=p, stream=strm, &
+                  stat=stat, errmsg=errmsg)
+        if (failed(stat)) then
+          call end_group()
+          return
+        end if
+      end if
+    end do
+    call end_group(stat, errmsg)
+    if (failed(stat)) return
+    ! ---- verify AFTER the group closed; NO unpack ----
+    if (due) then
+      do k = 1, nplist
+        ri = ridx(k)
+        if (ri == 0) cycle
+        off = int(ri - 1, int64) * int(ldb, int64)
+        nw  = int(nw_recv(ri), int64)
+        call dig_verify(rb, off, nw, d%dig_acc_, ri, d%dig_bad_, &
+                        pair_tag(me, peer_recv(ri)), vdev, d%dig_lat_, peer_recv(ri), &
+                        callno, first, strm, stat, errmsg)
+        if (failed(stat)) return
+        first = .false.
+      end do
+      if (vdev) then
+        ! device verdict: a refusal is in the latch; nothing is read back here
+        call halo_ok(stat, errmsg)
+        return
+      end if
+      call dig_verdict(d, npair, bad, strm, stat, errmsg)
+      if (failed(stat)) return
+      do k = 1, nplist
+        ri = ridx(k)
+        if (ri == 0) cycle
+        if (bad(ri) /= 0) then
+          write(msg, '(a,a,a,i0,a,i0,a)') 'in-band digest mismatch (', trim(kindtag), &
+               ') on the column from rank ', peer_recv(ri), ' (slot ', ri, &
+               '): corrupted in transit or from the wrong peer; do not unpack it'
+          call halo_fail(EDC_HALO_EDIGEST, 'exchange_buffers', trim(msg), stat, errmsg)
+          return
+        end if
+      end do
+    end if
+    call halo_ok(stat, errmsg)
+  end subroutine exch_core
+
+  ! ================= tuning resolution =================
+
+  subroutine resolve_tuned(comm, n, r, gdims, halo, per, allow_heuristic, &
+                           pd, stat, errmsg)
+    !! PROBE-mode resolution: measured probe on the MPI path (collective);
+    !! single-rank cliques degenerate to the heuristic; single-process
+    !! multi-rank cliques cannot measure per-rank creates — refuse unless
+    !! the caller (CACHED-miss path) allows the heuristic fallback.
+    type(communicator), intent(in)      :: comm
+    integer,            intent(in)      :: n, r, gdims(3), halo(3)
+    logical,            intent(in)      :: per(3)
+    logical,            intent(in)      :: allow_heuristic
+    integer,            intent(out)     :: pd(3)
+    integer,      intent(out), optional :: stat
+    character(*), intent(out), optional :: errmsg
+    real :: t_ms
+    if (comm%my_rank() >= 0) then
+      call probe_pdims(comm, n, r, gdims, halo, per, pd, t_ms, stat, errmsg)
+    else if (n == 1 .or. allow_heuristic) then
+      call choose_pdims(n, gdims, halo, pd, stat, errmsg)
+    else
+      call halo_fail(EDC_HALO_EINVAL, 'decomp_create', &
+           'HALO_TUNE_PROBE needs the MPI path (measurement is '// &
+           'collective); single-process multi-GPU cliques use '// &
+           'HALO_TUNE_CACHED or the default heuristic', stat, errmsg)
+    end if
+  end subroutine resolve_tuned
+
+  subroutine resolve_cached(comm, n, r, gdims, halo, per, cache_file, pd, &
+                            stat, errmsg)
+    !! CACHED-mode resolution: cache hit wins (validated against the
+    !! current grid — stale entries degrade to a miss); a miss probes
+    !! (MPI) or falls back to the heuristic, then rank 0 appends the
+    !! verdict. Cache write failure warns and continues.
+    type(communicator), intent(in)      :: comm
+    integer,            intent(in)      :: n, r, gdims(3), halo(3)
+    logical,            intent(in)      :: per(3)
+    character(*), intent(in),  optional :: cache_file
+    integer,            intent(out)     :: pd(3)
+    integer,      intent(out), optional :: stat
+    character(*), intent(out), optional :: errmsg
+    character(:), allocatable :: sig, path
+    real :: t_ms
+    logical :: found
+    integer :: vstat, wstat, sig_dev
+
+    ! Signature device: in single-process mode every per-rank create must
+    ! resolve against the SAME signature or a heterogeneous clique could
+    ! build decomps with different pdims from the same cache — use
+    ! rank 0's device for all local ranks. MPI mode keys
+    ! per process; divergence there is caught by pdims_consistency.
+    sig_dev = comm%device(r)
+    if (comm%my_rank() < 0) sig_dev = comm%device(0)
+    sig = tune_host_sig(sig_dev, comm%tier())
+    call tune_cache_path(sig, cache_file, path)
+    call tune_lookup(path, sig, n, gdims, halo, pd, t_ms, found)
+    if (found) then
+      call validate_grid(gdims, pd, halo, n, stat=vstat)
+      found = (vstat == 0)
+    end if
+    ! MPI path: the probe below is COLLECTIVE, so hit-vs-miss must be a
+    ! collective decision — a rank that hits an entry another rank's
+    ! create just wrote would otherwise skip the probe and deadlock the
+    ! rest (min-reduce: any miss => everyone probes).
+    if (comm%my_rank() >= 0 .and. n > 1) then
+      call agree_all(comm, r, found, stat, errmsg)
+      if (failed(stat)) return
+    end if
+    if (found) then
+      call halo_ok(stat, errmsg)
+      return
+    end if
+    call resolve_tuned(comm, n, r, gdims, halo, per, .true., pd, stat, errmsg)
+    if (failed(stat)) return
+    if (r == 0) then
+      ! probe reports a measured time only on the MPI path; heuristic
+      ! fallbacks record -1 ("chosen, unmeasured")
+      t_ms = -1.0
+      if (comm%my_rank() >= 0 .and. n > 1) t_ms = last_probe_ms_
+      call tune_append(path, sig, n, gdims, halo, pd, t_ms, wstat)
+      if (wstat /= 0) &
+        print *, 'edc WARNING: could not write tune cache ', path
+    end if
+  end subroutine resolve_cached
+
+  subroutine probe_pdims(comm, n, r, gdims, halo, per, best_pd, best_ms, &
+                         stat, errmsg)
+    !! Measured autotune on the MPI path (design notes §3.1, simplified):
+    !! for every valid factor triple, build a throwaway decomp + field,
+    !! run TUNE_N_WARM untimed + TUNE_N_TRIAL timed full updates (CUDA
+    !! events on the rank stream), reduce each trial to the global max
+    !! over ranks (allreduce, op_max — so every process sees identical
+    !! numbers and decisions stay collective), prune candidates slower
+    !! than TUNE_SKIP_FACTOR x the best after the first trial, keep the
+    !! lowest average. Per-candidate SETUP failures (decomp/field
+    !! allocation) are agreed collectively before any measurement, so a
+    !! rank-local OOM skips the candidate everywhere instead of
+    !! deadlocking the peers. Residual limitation:
+    !! CUDA/NCCL failures INSIDE the measured collectives return locally —
+    !! at that point the communicator itself is broken and peers surface
+    !! their own errors.
+    type(communicator), intent(in)      :: comm
+    integer,            intent(in)      :: n, r, gdims(3), halo(3)
+    logical,            intent(in)      :: per(3)
+    integer,            intent(out)     :: best_pd(3)
+    real,               intent(out)     :: best_ms
+    integer,      intent(out), optional :: stat
+    character(*), intent(out), optional :: errmsg
+    type(cartesian_decomp) :: td
+    real(real64), device, allocatable :: u(:,:,:), tl_d(:), tg_d(:)
+    real(real64) :: tg(1), tsum
+    type(cudaEvent) :: ev0, ev1
+    real :: ems, cand_ms
+    integer :: p1, p2, p3, q, cand(3), vstat, trial, istat, jstat, sstat
+    logical :: any_cand, skip, have_best, setup_ok
+    character(256) :: serr
+
+    best_pd = 0
+    best_ms = huge(0.0)
+    any_cand = .false.
+    have_best = .false.
+    istat = cudaSetDevice(comm%device(r))
+    call check_cuda(istat, 'probe_pdims/cudaSetDevice', r, stat, errmsg)
+    if (istat /= cudaSuccess) return
+    allocate(tl_d(1), tg_d(1))
+    istat = cudaEventCreate(ev0)
+    call check_cuda(istat, 'probe_pdims/cudaEventCreate', r, stat, errmsg)
+    if (istat /= cudaSuccess) return
+    istat = cudaEventCreate(ev1)
+    if (istat /= cudaSuccess) then
+      jstat = cudaEventDestroy(ev0)
+      call check_cuda(istat, 'probe_pdims/cudaEventCreate', r, stat, errmsg)
+      return
+    end if
+
+    do p1 = 1, n
+      if (mod(n, p1) /= 0) cycle
+      q = n / p1
+      do p2 = 1, q
+        if (mod(q, p2) /= 0) cycle
+        p3 = q / p2
+        cand = [p1, p2, p3]
+        call validate_grid(gdims, cand, halo, n, stat=vstat)
+        if (vstat /= 0) cycle
+        any_cand = .true.
+
+        ! local setup; failures become a COLLECTIVE skip of this candidate
+        ! (a rank-local error exit here would leave the peers blocked in
+        ! the next allreduce)
+        setup_ok = .true.
+        call decomp_create_impl(comm, td, gdims, halo, pdims=cand, &
+                                periodic=per, from_probe=.true., &
+                                stat=sstat, errmsg=serr)
+        if (sstat /= 0) setup_ok = .false.
+        if (setup_ok) then
+          block
+            integer :: s(3), astat
+            s = td%shape
+            allocate(u(s(1), s(2), s(3)), stat=astat)
+            if (astat /= 0) setup_ok = .false.
+          end block
+        end if
+        call agree_all(comm, r, setup_ok, stat, errmsg)
+        if (failed(stat)) then
+          if (allocated(u)) deallocate(u)
+          call decomp_destroy(td)
+          exit
+        end if
+        if (.not. setup_ok) then
+          if (allocated(u)) deallocate(u)
+          call decomp_destroy(td)
+          cycle
+        end if
+        u = 0.0_real64
+
+        do trial = 1, TUNE_N_WARM
+          call update_halos(td, u, stat=stat, errmsg=errmsg)
+          if (failed(stat)) exit
+        end do
+        if (.not. failed(stat)) call sync(comm, stat=stat, errmsg=errmsg)
+        if (failed(stat)) then
+          deallocate(u)
+          call decomp_destroy(td)
+          exit
+        end if
+
+        tsum = 0.0_real64
+        skip = .false.
+        do trial = 1, TUNE_N_TRIAL
+          istat = cudaEventRecord(ev0, comm%stream(r))
+          call update_halos(td, u, stat=stat, errmsg=errmsg)
+          if (failed(stat)) exit
+          istat = cudaEventRecord(ev1, comm%stream(r))
+          istat = cudaEventSynchronize(ev1)
+          istat = cudaEventElapsedTime(ems, ev0, ev1)
+          ! global worst-rank time for this trial — identical on all ranks
+          tl_d = real(ems, real64)
+          call allreduce(comm, r, tl_d, tg_d, op=op_max, stat=stat, &
+                         errmsg=errmsg)
+          call settle_inprogress(comm, r, stat, errmsg)
+          if (failed(stat)) exit
+          call sync(comm, stat=stat, errmsg=errmsg)
+          if (failed(stat)) exit
+          tg = tg_d
+          tsum = tsum + tg(1)
+          ! skip when the first trial is TUNE_SKIP_FACTOR x SLOWER than
+          ! the best average. (The factor was originally on
+          ! the measured side — cuDecomp's literal form with a FRACTIONAL
+          ! threshold — which pruned candidates up to 2x FASTER than the
+          ! incumbent, so only the first-enumerated triple could win and
+          ! CACHED persisted the wrong verdict.)
+          if (trial == 1 .and. have_best .and. &
+              real(tg(1)) > TUNE_SKIP_FACTOR * best_ms) then
+            skip = .true.
+            exit
+          end if
+        end do
+        deallocate(u)
+        call decomp_destroy(td)
+        if (failed(stat)) exit
+
+        if (.not. skip) then
+          cand_ms = real(tsum) / TUNE_N_TRIAL
+          if (.not. have_best .or. cand_ms < best_ms) then
+            have_best = .true.
+            best_ms = cand_ms
+            best_pd = cand
+          end if
+        end if
+      end do
+      if (failed(stat)) exit
+    end do
+
+    istat = cudaEventDestroy(ev0)
+    istat = cudaEventDestroy(ev1)
+    if (failed(stat)) return
+    if (.not. any_cand) then
+      call halo_fail(EDC_HALO_EGRID, 'probe_pdims', &
+           'no factorization of nranks fits gdims/halo', stat, errmsg)
+      return
+    end if
+    ! Candidates existed but EVERY one was agreed-skipped
+    ! (rank-local setup failures): without this arm the probe returned
+    ! stat==0 with best_pd == [0,0,0] — success with a garbage grid. The
+    ! skip decisions are collective (agree_all), so this refusal is
+    ! identical on every rank.
+    if (.not. have_best) then
+      call halo_fail(EDC_HALO_EGRID, 'probe_pdims', &
+           'every candidate failed setup on some rank (probe measured '// &
+           'nothing) — see the per-rank messages above', stat, errmsg)
+      return
+    end if
+    last_probe_ms_ = best_ms
+    call halo_ok(stat, errmsg)
+  end subroutine probe_pdims
+
+  subroutine agree_all(comm, r, flag, stat, errmsg)
+    !! Collective AND of a local flag (min-reduce through allreduce).
+    type(communicator), intent(in)      :: comm
+    integer,            intent(in)      :: r
+    logical,            intent(inout)   :: flag
+    integer,      intent(out), optional :: stat
+    character(*), intent(out), optional :: errmsg
+    real(real64), device, allocatable :: fl_d(:), fg_d(:)
+    real(real64) :: fg(1)
+    integer :: istat
+    istat = cudaSetDevice(comm%device(r))
+    call check_cuda(istat, 'agree_all/cudaSetDevice', r, stat, errmsg)
+    if (istat /= cudaSuccess) return
+    allocate(fl_d(1), fg_d(1))
+    fl_d = merge(1.0_real64, 0.0_real64, flag)
+    call allreduce(comm, r, fl_d, fg_d, op=op_min, stat=stat, errmsg=errmsg)
+    call settle_inprogress(comm, r, stat, errmsg)
+    if (failed(stat)) return
+    call sync(comm, stat=stat, errmsg=errmsg)
+    if (failed(stat)) return
+    fg = fg_d
+    flag = fg(1) > 0.5_real64
+  end subroutine agree_all
+
+  subroutine pdims_consistency(comm, r, pd, stat, errmsg)
+    !! Collective agreement check: op_max over each component must equal
+    !! every rank's local value, or the tuned resolution diverged.
+    type(communicator), intent(in)      :: comm
+    integer,            intent(in)      :: r
+    integer,            intent(in)      :: pd(3)
+    integer,      intent(out), optional :: stat
+    character(*), intent(out), optional :: errmsg
+    real(real64), device, allocatable :: pl_d(:), pg_d(:)
+    real(real64) :: pg(3)
+    integer :: istat
+    istat = cudaSetDevice(comm%device(r))
+    call check_cuda(istat, 'pdims_consistency/cudaSetDevice', r, stat, errmsg)
+    if (istat /= cudaSuccess) return
+    allocate(pl_d(3), pg_d(3))
+    pl_d = real(pd, real64)
+    call allreduce(comm, r, pl_d, pg_d, op=op_max, stat=stat, errmsg=errmsg)
+    call settle_inprogress(comm, r, stat, errmsg)
+    if (failed(stat)) return
+    call sync(comm, stat=stat, errmsg=errmsg)
+    if (failed(stat)) return
+    pg = pg_d
+    if (any(nint(pg) /= pd)) then
+      call halo_fail(EDC_HALO_EGRID, 'decomp_create', &
+           'tuned pdims disagree across ranks (divergent tuning cache '// &
+           'or heterogeneous devices) — pass explicit pdims or clear '// &
+           'the cache', stat, errmsg)
+      return
+    end if
+    call halo_ok(stat, errmsg)
+  end subroutine pdims_consistency
+
+  ! ================= tier-adaptive granularity =================
+
+  pure integer function chunks_for_tier(tier)
+    !! Tier default sub-chunk count. Tier hook: the measured default is 1
+    !! on every tier (K=1 measured fastest on both reference hosts, PCIe
+    !! host-bridge and NVLink);
+    !! re-tunable per tier in a minor release.
+    integer, intent(in) :: tier
+    if (tier == TIER_NVLINK) then
+      chunks_for_tier = HALO_CHUNKS_NVLINK   ! = 1 since 1.0
+    else
+      chunks_for_tier = 1
+    end if
+  end function chunks_for_tier
+
+  subroutine resolve_nchunks(tier, chunks, nk, user_set)
+    !! Local sub-chunk resolution (no collectives): tier default, then the
+    !! EDC_HALO_CHUNKS env (iostat-checked; empty/unparseable ==
+    !! unset), then the explicit `chunks` arg — highest precedence. Clamped
+    !! to [1, HALO_MAX_CHUNKS]. user_set records whether env/arg overrode
+    !! the tier default (drives the single-process-ignored warning).
+    integer, intent(in)            :: tier
+    integer, intent(in),  optional :: chunks
+    integer, intent(out)           :: nk
+    logical, intent(out)           :: user_set
+    integer :: v, ios
+    character(:), allocatable :: tok
+    nk = chunks_for_tier(tier)
+    user_set = .false.
+    if (env_is_set('EDC_HALO_CHUNKS')) then
+      tok = trim(adjustl(env_value('EDC_HALO_CHUNKS')))
+      ! Pure-digit gate BEFORE the read: list-directed input treats '/',
+      ! '3*', bare ',' etc. as ios==0 while leaving v UNASSIGNED, and
+      ! would silently truncate '1.9' to 1. verify() rejects any
+      ! non-digit token so empty/unparseable falls through to the tier
+      ! default exactly as documented.
+      if (len(tok) > 0) then
+        if (verify(tok, '0123456789') == 0) then
+          v = 0
+          read(tok, *, iostat=ios) v
+          if (ios == 0) then
+            nk = v
+            user_set = .true.
+          end if
+        end if
+      end if
+      if (.not. user_set) &   ! say so instead of silently ignoring
+        print '(a,a,a)', ' edc note: EDC_HALO_CHUNKS="', tok, &
+          '" ignored (not a positive integer) - tier default used'
+    end if
+    if (present(chunks)) then
+      nk = chunks
+      user_set = .true.
+    end if
+    if (nk < 1) nk = 1
+    if (nk > HALO_MAX_CHUNKS) then
+      print *, 'edc WARNING: halo chunks clamped to HALO_MAX_CHUNKS =', &
+               HALO_MAX_CHUNKS
+      nk = HALO_MAX_CHUNKS
+    end if
+  end subroutine resolve_nchunks
+
+  subroutine adopt_nchunks(comm, r, nk, agreed_fail, stat, errmsg)
+    !! MPI-mode consistency: reduce nk to the comm-min and adopt it
+    !! on every rank, so every neighbour pair posts an identical sub-message
+    !! count (NCCL matches tagless P2P by posting order — a mismatch would
+    !! deadlock). Any K is correctness-equivalent, so this reconciles rather
+    !! than erroring; one warning where the local request was reduced.
+    !! agreed_fail rides the same op_min reduce negated
+    !! (min of -code == -(max code)), agreeing a rank-local refusal code
+    !! across the comm in the same collective; when the agreed code is
+    !! nonzero nk is left untouched and the caller refuses collectively.
+    type(communicator), intent(in)      :: comm
+    integer,            intent(in)      :: r
+    integer,            intent(inout)   :: nk
+    integer,            intent(inout)   :: agreed_fail
+    integer,      intent(out), optional :: stat
+    character(*), intent(out), optional :: errmsg
+    real(real64), device, allocatable :: nl_d(:), ng_d(:)
+    real(real64) :: ng(2)
+    integer :: istat, adopted
+    istat = cudaSetDevice(comm%device(r))
+    call check_cuda(istat, 'adopt_nchunks/cudaSetDevice', r, stat, errmsg)
+    if (istat /= cudaSuccess) return
+    allocate(nl_d(2), ng_d(2))
+    nl_d(1) = real(nk, real64)
+    nl_d(2) = -real(agreed_fail, real64)
+    call allreduce(comm, r, nl_d, ng_d, op=op_min, stat=stat, errmsg=errmsg)
+    call settle_inprogress(comm, r, stat, errmsg)
+    if (failed(stat)) return
+    call sync(comm, stat=stat, errmsg=errmsg)
+    if (failed(stat)) return
+    ng = ng_d
+    agreed_fail = -nint(ng(2))
+    if (agreed_fail /= 0) then
+      call halo_ok(stat, errmsg)
+      return
+    end if
+    adopted = nint(ng(1))
+    if (adopted /= nk) &
+      print *, 'edc WARNING: halo chunks adopted comm-min', adopted, &
+               '(this rank requested', nk, ')'
+    nk = adopted
+    call halo_ok(stat, errmsg)
+  end subroutine adopt_nchunks
+
+  subroutine agree_create(comm, r, code, msg, gdims, halo, per, tmode, pdraw, &
+                          xcrc, stat, errmsg)
+    !! Collective agreement of a rank-local validation code
+    !! (op_max through allreduce): every rank of an MPI-mode
+    !! decomp_create proceeds or refuses TOGETHER — a rank-local early
+    !! return under divergent misuse/arguments would strand the healthy
+    !! rank in the create path's later collectives.
+    !!
+    !! Since 1.0 the caller's arguments RIDE the same
+    !! allreduce — the payload is 1 + 2*13 = 27 real64 slots
+    !! [code, +gdims, -gdims, +halo, -halo, +periodic, -periodic,
+    !! +tune_mode, -tune_mode, +pdims, -pdims] under op_max, so every rank
+    !! sees max and min of every argument (exact for integers < 2**53;
+    !! logicals as 0/1; an ABSENT pdims is encoded as 0 on that rank, so
+    !! "explicit pdims on rank A, heuristic on rank B" is a divergence even
+    !! when the resolved grids would agree — intended). Verdict rule
+    !! (identical on every rank): an agreed rank-local failure wins;
+    !! otherwise the first divergent argument in the order gdims, halo,
+    !! periodic, pdims (EDC_HALO_EGRID) then tune_mode (EDC_HALO_EINVAL),
+    !! with the message naming the argument and both extreme values.
+    !! Zero extra collectives.
+    type(communicator), intent(in)      :: comm
+    integer,            intent(in)      :: r
+    integer,            intent(inout)   :: code
+    character(*),       intent(inout)   :: msg
+    integer,            intent(in)      :: gdims(3), halo(3), tmode, pdraw(3)
+    logical,            intent(in)      :: per(3)
+    integer,            intent(in)      :: xcrc   !! explicit cuts + clip CRC (0 = none); 1.1
+    integer,      intent(out), optional :: stat
+    character(*), intent(out), optional :: errmsg
+    integer, parameter :: NV = 14, NS = 1 + 2*NV
+    real(real64), device, allocatable :: cl_d(:), cg_d(:)
+    real(real64) :: cl(NS), cg(NS)
+    integer :: istat, k, agreed
+    integer :: v(NV)
+    character(12), parameter :: names(NV) = [character(12) :: &
+      'gdims(1)', 'gdims(2)', 'gdims(3)', 'halo(1)', 'halo(2)', 'halo(3)', &
+      'periodic(1)', 'periodic(2)', 'periodic(3)', 'tune_mode', &
+      'pdims(1)', 'pdims(2)', 'pdims(3)', 'cuts/clip']
+    istat = cudaSetDevice(comm%device(r))
+    call check_cuda(istat, 'agree_create/cudaSetDevice', r, stat, errmsg)
+    if (istat /= cudaSuccess) return
+    v(1:3)   = gdims
+    v(4:6)   = halo
+    v(7:9)   = merge(1, 0, per)
+    v(10)    = tmode
+    v(11:13) = pdraw
+    v(14)    = xcrc
+    cl(1) = real(code, real64)
+    do k = 1, NV
+      cl(2*k)   =  real(v(k), real64)
+      cl(2*k+1) = -real(v(k), real64)
+    end do
+    allocate(cl_d(NS), cg_d(NS))
+    cl_d = cl
+    call allreduce(comm, r, cl_d, cg_d, op=op_max, stat=stat, errmsg=errmsg)
+    call settle_inprogress(comm, r, stat, errmsg)
+    if (failed(stat)) return
+    call sync(comm, stat=stat, errmsg=errmsg)
+    if (failed(stat)) return
+    cg = cg_d
+    agreed = nint(cg(1))
+    if (agreed /= 0) then
+      code = agreed          ! an agreed rank-local failure wins
+    else
+      ! divergence: max(+v) /= -max(-v); fixed argument order, first hit
+      do k = 1, NV
+        if (nint(cg(2*k)) /= -nint(cg(2*k+1))) then
+          code = merge(EDC_HALO_EINVAL, EDC_HALO_EGRID, k == 10)
+          if (k == 14) then
+            write(msg, '(a)') 'explicit cut lists or clip diverge across ranks '// &
+              '(cut/clip CRC differs; every rank must pass the same lists)'
+          else if (k >= 7 .and. k <= 9) then
+            write(msg, '(a,a,a)') trim(names(k)), &
+              ' diverges across ranks (.true. on some ranks, .false. on others)'
+          else if (k >= 11) then
+            write(msg, '(a,a,i0,a,i0,a)') trim(names(k)), &
+              ' diverges across ranks (min ', -nint(cg(2*k+1)), ', max ', nint(cg(2*k)), &
+              '; 0 = pdims absent on that rank)'
+          else
+            write(msg, '(a,a,i0,a,i0,a)') trim(names(k)), &
+              ' diverges across ranks (min ', -nint(cg(2*k+1)), ', max ', nint(cg(2*k)), ')'
+          end if
+          exit
+        end if
+      end do
+    end if
+    call halo_ok(stat, errmsg)
+  end subroutine agree_create
+
+  ! ================= sub-chunk pipeline resources =================
+
+  subroutine create_pipe(d, stat, errmsg)
+    !! Create the second (pack/unpack) stream, the 2*chunks per-chunk
+    !! handoff events, and the two cross-axis/exit join events.
+    !! Partial-failure teardown leaves the decomp with pipe_ready_ = .false.
+    !! and no leaked handles. Called only when d%chunks > 1; the device is
+    !! already current.
+    type(cartesian_decomp), intent(inout)  :: d
+    integer,      intent(out), optional    :: stat
+    character(*), intent(out), optional    :: errmsg
+    integer :: istat, istat2, c, made
+    d%pipe_ready_ = .false.
+    istat = cudaStreamCreate(d%pack_stream_)
+    call check_cuda(istat, 'create_pipe/cudaStreamCreate', d%rank_, stat, errmsg)
+    if (istat /= cudaSuccess) then
+      d%pack_stream_ = 0
+      return
+    end if
+    allocate(d%pack_ev_(d%chunks), d%comm_ev_(d%chunks))
+    made = 0
+    do c = 1, d%chunks
+      istat = cudaEventCreateWithFlags(d%pack_ev_(c), cudaEventDisableTiming)
+      if (istat /= cudaSuccess) exit
+      istat = cudaEventCreateWithFlags(d%comm_ev_(c), cudaEventDisableTiming)
+      if (istat /= cudaSuccess) then
+        made = c - 1                 ! comm_ev_(c) not created
+        istat = cudaEventDestroy(d%pack_ev_(c))
+        exit
+      end if
+      made = c
+    end do
+    if (made == d%chunks) then
+      istat = cudaEventCreateWithFlags(d%join_a_, cudaEventDisableTiming)
+      if (istat == cudaSuccess) then
+        istat = cudaEventCreateWithFlags(d%join_b_, cudaEventDisableTiming)
+        ! reclaim join_a_ if only join_b_ failed (it would otherwise
+        ! leak — the teardown below never destroys it)
+        if (istat /= cudaSuccess) istat2 = cudaEventDestroy(d%join_a_)
+      end if
+    end if
+    if (made /= d%chunks .or. istat /= cudaSuccess) then
+      do c = 1, made
+        istat = cudaEventDestroy(d%pack_ev_(c))
+        istat = cudaEventDestroy(d%comm_ev_(c))
+      end do
+      if (allocated(d%pack_ev_)) deallocate(d%pack_ev_)
+      if (allocated(d%comm_ev_)) deallocate(d%comm_ev_)
+      istat = cudaStreamDestroy(d%pack_stream_)
+      d%pack_stream_ = 0
+      call halo_fail(EDC_HALO_EALLOC, 'decomp_create', &
+                     'pipeline event/stream creation failed', stat, errmsg)
+      return
+    end if
+    d%pipe_ready_ = .true.
+    call halo_ok(stat, errmsg)
+  end subroutine create_pipe
+
+  subroutine release_overlap(d)
+    !! Idempotent teardown of the overlap machinery (comm stream +
+    !! ready/done events). Used both by decomp_destroy and by the
+    !! decomp_create failure paths (the decomp is not yet live there, so
+    !! decomp_destroy's live-gated teardown would skip it). Device set.
+    type(cartesian_decomp), intent(inout) :: d
+    integer :: istat
+    if (d%overlap_ready_) then
+      istat = cudaEventDestroy(d%ready_ev_)
+      istat = cudaEventDestroy(d%done_ev_)
+      istat = cudaStreamDestroy(d%comm_stream_)
+      d%comm_stream_ = 0
+      d%overlap_ready_ = .false.
+    end if
+  end subroutine release_overlap
+
+  subroutine destroy_pipe(d)
+    !! Idempotent teardown of the pipeline resources. Device already set.
+    type(cartesian_decomp), intent(inout) :: d
+    integer :: istat, c
+    if (d%pipe_ready_) then
+      do c = 1, size(d%pack_ev_)
+        istat = cudaEventDestroy(d%pack_ev_(c))
+        istat = cudaEventDestroy(d%comm_ev_(c))
+      end do
+      istat = cudaEventDestroy(d%join_a_)
+      istat = cudaEventDestroy(d%join_b_)
+      istat = cudaStreamDestroy(d%pack_stream_)
+      d%pack_stream_ = 0
+      d%pipe_ready_ = .false.
+    end if
+    if (allocated(d%pack_ev_)) deallocate(d%pack_ev_)
+    if (allocated(d%comm_ev_)) deallocate(d%comm_ev_)
+  end subroutine destroy_pipe
+
+  pure subroutine chunk_range(nchunks, c, ext, o0, cnt)
+    !! Even 0-based partition of [0,ext) into nchunks contiguous pieces
+    !! (block_range logic, identical on both ends of a pair since `ext` is a
+    !! shared face extent). Chunk c (0-based) spans [o0, o0+cnt); cnt == 0
+    !! when ext < nchunks (skipped on both sides — no count-0 NCCL reliance).
+    integer,        intent(in)  :: nchunks, c
+    integer(int64), intent(in)  :: ext
+    integer(int64), intent(out) :: o0, cnt
+    integer(int64) :: base, rem
+    base = ext / nchunks
+    rem  = mod(ext, int(nchunks, int64))
+    if (int(c, int64) < rem) then
+      o0  = int(c, int64) * (base + 1)
+      cnt = base + 1
+    else
+      o0  = rem * (base + 1) + (int(c, int64) - rem) * base
+      cnt = base
+    end if
+  end subroutine chunk_range
+
+  pure subroutine sub_desc(w, hgt, dpt, sd, cnt, fx, fy, fz)
+    !! Face descriptor extents with the slowest non-unit dim `sd`
+    !! (1=w 2=hgt 3=dpt) replaced by a chunk's slow-extent count `cnt`
+    !! (chunk the outer extent so the pack kernel's div/mod
+    !! basis is preserved — the other two extents are unchanged).
+    integer(int64), intent(in)  :: w, hgt, dpt, cnt
+    integer,        intent(in)  :: sd
+    integer(int64), intent(out) :: fx, fy, fz
+    fx = w; fy = hgt; fz = dpt
+    select case (sd)
+    case (1); fx = cnt
+    case (2); fy = cnt
+    case (3); fz = cnt
+    end select
+  end subroutine sub_desc
+
+! ====================== real64 ======================
+#define EDC_T real(real64)
+#define EDC_ALIGN 32
+#define EDC_WORK work_r8
+#define EDC_ENSW ensure_work_r8
+#define EDC_AXB axis_begin_r8
+#define EDC_AXE axis_end_r8
+#define EDC_AXP axis_pipe_r8
+#define EDC_UH update_halos_r8
+#define EDC_KIND 1
+#define EDC_UHB update_halos_begin_r8
+#define EDC_UHE update_halos_end_r8
+#define EDC_CUT_PASS cut_pass_r8
+#define EDC_CUT_RUN cut_run_r8
+#define EDC_UHR update_halos_reduce_r8
+#define EDC_WPE 2
+#define EDC_WVIEW work_view_r8
+#include "edc_halo_updates.inc"
+#include "edc_halo_cuts.inc"
+#undef EDC_T
+#undef EDC_ALIGN
+#undef EDC_WORK
+#undef EDC_ENSW
+#undef EDC_AXB
+#undef EDC_AXE
+#undef EDC_AXP
+#undef EDC_UH
+#undef EDC_KIND
+#undef EDC_UHB
+#undef EDC_UHE
+#undef EDC_CUT_PASS
+#undef EDC_CUT_RUN
+#undef EDC_UHR
+#undef EDC_WPE
+#undef EDC_WVIEW
+
+! ====================== real32 ======================
+#define EDC_T real(real32)
+#define EDC_ALIGN 64
+#define EDC_WORK work_r4
+#define EDC_ENSW ensure_work_r4
+#define EDC_AXB axis_begin_r4
+#define EDC_AXE axis_end_r4
+#define EDC_AXP axis_pipe_r4
+#define EDC_UH update_halos_r4
+#define EDC_KIND 2
+#define EDC_UHB update_halos_begin_r4
+#define EDC_UHE update_halos_end_r4
+#define EDC_CUT_PASS cut_pass_r4
+#define EDC_CUT_RUN cut_run_r4
+#define EDC_UHR update_halos_reduce_r4
+#define EDC_WPE 1
+#define EDC_WVIEW work_view_r4
+#include "edc_halo_updates.inc"
+#include "edc_halo_cuts.inc"
+#undef EDC_T
+#undef EDC_ALIGN
+#undef EDC_WORK
+#undef EDC_ENSW
+#undef EDC_AXB
+#undef EDC_AXE
+#undef EDC_AXP
+#undef EDC_UH
+#undef EDC_KIND
+#undef EDC_UHB
+#undef EDC_UHE
+#undef EDC_CUT_PASS
+#undef EDC_CUT_RUN
+#undef EDC_UHR
+#undef EDC_WPE
+#undef EDC_WVIEW
+
+! ====================== complex(real64) (c8) ======================
+! Complex re-instantiates the same engine — the generic
+! send/recv carry it as 2*n reals and halo_copy1/2 copy it
+! element-wise. Slot alignment = 256 B / 16 B = 16 elements.
+#define EDC_T complex(real64)
+#define EDC_ALIGN 16
+#define EDC_WORK work_c8
+#define EDC_ENSW ensure_work_c8
+#define EDC_AXB axis_begin_c8
+#define EDC_AXE axis_end_c8
+#define EDC_AXP axis_pipe_c8
+#define EDC_UH update_halos_c8
+#define EDC_KIND 3
+#define EDC_UHB update_halos_begin_c8
+#define EDC_UHE update_halos_end_c8
+#define EDC_CUT_PASS cut_pass_c8
+#define EDC_CUT_RUN cut_run_c8
+#define EDC_UHR update_halos_reduce_c8
+#define EDC_WPE 4
+#define EDC_WVIEW work_view_c8
+#include "edc_halo_updates.inc"
+#include "edc_halo_cuts.inc"
+#undef EDC_T
+#undef EDC_ALIGN
+#undef EDC_WORK
+#undef EDC_ENSW
+#undef EDC_AXB
+#undef EDC_AXE
+#undef EDC_AXP
+#undef EDC_UH
+#undef EDC_KIND
+#undef EDC_UHB
+#undef EDC_UHE
+#undef EDC_CUT_PASS
+#undef EDC_CUT_RUN
+#undef EDC_UHR
+#undef EDC_WPE
+#undef EDC_WVIEW
+
+! ====================== complex(real32) (c4) ======================
+! Slot alignment = 256 B / 8 B = 32 elements.
+#define EDC_T complex(real32)
+#define EDC_ALIGN 32
+#define EDC_WORK work_c4
+#define EDC_ENSW ensure_work_c4
+#define EDC_AXB axis_begin_c4
+#define EDC_AXE axis_end_c4
+#define EDC_AXP axis_pipe_c4
+#define EDC_UH update_halos_c4
+#define EDC_KIND 4
+#define EDC_UHB update_halos_begin_c4
+#define EDC_UHE update_halos_end_c4
+#define EDC_CUT_PASS cut_pass_c4
+#define EDC_CUT_RUN cut_run_c4
+#define EDC_UHR update_halos_reduce_c4
+#define EDC_WPE 2
+#define EDC_WVIEW work_view_c4
+#include "edc_halo_updates.inc"
+#include "edc_halo_cuts.inc"
+#undef EDC_T
+#undef EDC_ALIGN
+#undef EDC_WORK
+#undef EDC_ENSW
+#undef EDC_AXB
+#undef EDC_AXE
+#undef EDC_AXP
+#undef EDC_UH
+#undef EDC_KIND
+#undef EDC_UHB
+#undef EDC_UHE
+#undef EDC_CUT_PASS
+#undef EDC_CUT_RUN
+#undef EDC_UHR
+#undef EDC_WPE
+#undef EDC_WVIEW
+
+! ====================== integer(int32) (i4) ======================
+! Integer kinds (1.1): the same two engines, exact by construction.
+#define EDC_T integer(int32)
+#define EDC_ALIGN 64
+#define EDC_WORK work_i4
+#define EDC_ENSW ensure_work_i4
+#define EDC_AXB axis_begin_i4
+#define EDC_AXE axis_end_i4
+#define EDC_AXP axis_pipe_i4
+#define EDC_UH update_halos_i4
+#define EDC_KIND 5
+#define EDC_UHB update_halos_begin_i4
+#define EDC_UHE update_halos_end_i4
+#define EDC_CUT_PASS cut_pass_i4
+#define EDC_CUT_RUN cut_run_i4
+#define EDC_UHR update_halos_reduce_i4
+#define EDC_WPE 1
+#define EDC_WVIEW work_view_i4
+#include "edc_halo_updates.inc"
+#include "edc_halo_cuts.inc"
+#undef EDC_T
+#undef EDC_ALIGN
+#undef EDC_WORK
+#undef EDC_ENSW
+#undef EDC_AXB
+#undef EDC_AXE
+#undef EDC_AXP
+#undef EDC_UH
+#undef EDC_KIND
+#undef EDC_UHB
+#undef EDC_UHE
+#undef EDC_CUT_PASS
+#undef EDC_CUT_RUN
+#undef EDC_UHR
+#undef EDC_WPE
+#undef EDC_WVIEW
+
+! ====================== integer(int64) (i8) ======================
+#define EDC_T integer(int64)
+#define EDC_ALIGN 32
+#define EDC_WORK work_i8
+#define EDC_ENSW ensure_work_i8
+#define EDC_AXB axis_begin_i8
+#define EDC_AXE axis_end_i8
+#define EDC_AXP axis_pipe_i8
+#define EDC_UH update_halos_i8
+#define EDC_KIND 6
+#define EDC_UHB update_halos_begin_i8
+#define EDC_UHE update_halos_end_i8
+#define EDC_CUT_PASS cut_pass_i8
+#define EDC_CUT_RUN cut_run_i8
+#define EDC_UHR update_halos_reduce_i8
+#define EDC_WPE 2
+#define EDC_WVIEW work_view_i8
+#include "edc_halo_updates.inc"
+#include "edc_halo_cuts.inc"
+#undef EDC_T
+#undef EDC_ALIGN
+#undef EDC_WORK
+#undef EDC_ENSW
+#undef EDC_AXB
+#undef EDC_AXE
+#undef EDC_AXP
+#undef EDC_UH
+#undef EDC_KIND
+#undef EDC_UHB
+#undef EDC_UHE
+#undef EDC_CUT_PASS
+#undef EDC_CUT_RUN
+#undef EDC_UHR
+#undef EDC_WPE
+#undef EDC_WVIEW
+
+end module edc_halo

@@ -1,0 +1,288 @@
+module edc_nvml
+  !! Tier-2 discovery: a minimal NVML subset over bind(C) interfaces
+  !! (linked against libnvidia-ml). OPTIONAL AT RUNTIME: everything routes
+  !! through nvml_available(); if nvmlInit_v2 fails (or
+  !! EDC_DISABLE_NVML=1), callers degrade to Tier-1 cudafor-only
+  !! discovery silently.
+  use, intrinsic :: iso_c_binding, only: c_int, c_ptr, c_null_ptr
+  use edc_env, only: env_value
+  implicit none
+  private
+
+  public :: nvml_available, nvml_shutdown_all
+  public :: nvml_common_ancestor, nvml_nvlink_active, nvml_p2p_status
+  public :: nvml_temperature_c, nvml_power_mw, nvml_utilization
+  public :: nvml_pcie_link
+  public :: nvml_clock_sm_mhz, nvml_max_clock_sm_mhz
+  ! nvmlGpuTopologyLevel_t
+  integer, parameter, public :: NVML_TOPO_INTERNAL   = 0
+  integer, parameter, public :: NVML_TOPO_SINGLE     = 10
+  integer, parameter, public :: NVML_TOPO_MULTIPLE   = 20
+  integer, parameter, public :: NVML_TOPO_HOSTBRIDGE = 30
+  integer, parameter, public :: NVML_TOPO_NODE       = 40
+  integer, parameter, public :: NVML_TOPO_SYSTEM     = 50
+  ! nvmlGpuP2PCapsIndex_t
+  integer, parameter, public :: NVML_P2P_CAPS_READ  = 0
+  integer, parameter, public :: NVML_P2P_CAPS_WRITE = 1
+  ! nvmlGpuP2PStatus_t: 0 == OK
+  integer, parameter, public :: NVML_P2P_STATUS_OK = 0
+
+  logical :: tried = .false.
+  logical :: usable = .false.
+
+  interface
+    function nvmlInit_v2() bind(C, name='nvmlInit_v2') result(rc)
+      import :: c_int
+      integer(c_int) :: rc
+    end function
+    function nvmlShutdown() bind(C, name='nvmlShutdown') result(rc)
+      import :: c_int
+      integer(c_int) :: rc
+    end function
+    function nvmlDeviceGetCount_v2(n) bind(C, name='nvmlDeviceGetCount_v2') result(rc)
+      import :: c_int
+      integer(c_int), intent(out) :: n
+      integer(c_int) :: rc
+    end function
+    function nvmlDeviceGetHandleByIndex_v2(idx, dev) &
+        bind(C, name='nvmlDeviceGetHandleByIndex_v2') result(rc)
+      import :: c_int, c_ptr
+      integer(c_int), value :: idx
+      type(c_ptr), intent(out) :: dev
+      integer(c_int) :: rc
+    end function
+    function nvmlDeviceGetTopologyCommonAncestor(d1, d2, level) &
+        bind(C, name='nvmlDeviceGetTopologyCommonAncestor') result(rc)
+      import :: c_int, c_ptr
+      type(c_ptr), value :: d1, d2
+      integer(c_int), intent(out) :: level
+      integer(c_int) :: rc
+    end function
+    function nvmlDeviceGetNvLinkState(dev, link, active) &
+        bind(C, name='nvmlDeviceGetNvLinkState') result(rc)
+      import :: c_int, c_ptr
+      type(c_ptr), value :: dev
+      integer(c_int), value :: link
+      integer(c_int), intent(out) :: active
+      integer(c_int) :: rc
+    end function
+    function nvmlDeviceGetP2PStatus(d1, d2, caps_index, status) &
+        bind(C, name='nvmlDeviceGetP2PStatus') result(rc)
+      import :: c_int, c_ptr
+      type(c_ptr), value :: d1, d2
+      integer(c_int), value :: caps_index
+      integer(c_int), intent(out) :: status
+      integer(c_int) :: rc
+    end function
+    function nvmlDeviceGetClockInfo(dev, ctype, mhz) &
+        bind(C, name='nvmlDeviceGetClockInfo') result(rc)
+      import :: c_int, c_ptr
+      type(c_ptr), value :: dev
+      integer(c_int), value :: ctype
+      integer(c_int), intent(out) :: mhz
+      integer(c_int) :: rc
+    end function
+    function nvmlDeviceGetMaxClockInfo(dev, ctype, mhz) &
+        bind(C, name='nvmlDeviceGetMaxClockInfo') result(rc)
+      import :: c_int, c_ptr
+      type(c_ptr), value :: dev
+      integer(c_int), value :: ctype
+      integer(c_int), intent(out) :: mhz
+      integer(c_int) :: rc
+    end function
+    function nvmlDeviceGetTemperature(dev, sensor, temp) &
+        bind(C, name='nvmlDeviceGetTemperature') result(rc)
+      import :: c_int, c_ptr
+      type(c_ptr), value :: dev
+      integer(c_int), value :: sensor
+      integer(c_int), intent(out) :: temp
+      integer(c_int) :: rc
+    end function
+    function nvmlDeviceGetPowerUsage(dev, mw) &
+        bind(C, name='nvmlDeviceGetPowerUsage') result(rc)
+      import :: c_int, c_ptr
+      type(c_ptr), value :: dev
+      integer(c_int), intent(out) :: mw
+      integer(c_int) :: rc
+    end function
+    function nvmlDeviceGetUtilizationRates(dev, util) &
+        bind(C, name='nvmlDeviceGetUtilizationRates') result(rc)
+      import :: c_int, c_ptr
+      type(c_ptr), value :: dev
+      integer(c_int), intent(out) :: util(2)   ! {gpu, memory} percent
+      integer(c_int) :: rc
+    end function
+    function nvmlDeviceGetCurrPcieLinkGeneration(dev, gen) &
+        bind(C, name='nvmlDeviceGetCurrPcieLinkGeneration') result(rc)
+      import :: c_int, c_ptr
+      type(c_ptr), value :: dev
+      integer(c_int), intent(out) :: gen
+      integer(c_int) :: rc
+    end function
+    function nvmlDeviceGetCurrPcieLinkWidth(dev, width) &
+        bind(C, name='nvmlDeviceGetCurrPcieLinkWidth') result(rc)
+      import :: c_int, c_ptr
+      type(c_ptr), value :: dev
+      integer(c_int), intent(out) :: width
+      integer(c_int) :: rc
+    end function
+  end interface
+
+contains
+
+  function nvml_available() result(ok)
+    !! First call attempts nvmlInit_v2 (cached). EDC_DISABLE_NVML=1
+    !! forces the Tier-1 fallback (also how t22 exercises it).
+    logical :: ok
+    if (.not. tried) then
+      tried = .true.
+      if (env_value('EDC_DISABLE_NVML') == '1') then
+        usable = .false.
+      else
+        usable = (nvmlInit_v2() == 0)
+        if (.not. usable) &
+          print *, 'edc note: NVML init failed; using cudafor-only discovery'
+      end if
+    end if
+    ok = usable
+  end function nvml_available
+
+  subroutine nvml_shutdown_all()
+    integer(c_int) :: rc
+    if (usable) rc = nvmlShutdown()
+    usable = .false.
+    tried = .false.
+  end subroutine nvml_shutdown_all
+
+  function handle(dev) result(h)
+    integer, intent(in) :: dev
+    type(c_ptr) :: h
+    integer(c_int) :: rc
+    h = c_null_ptr
+    rc = nvmlDeviceGetHandleByIndex_v2(int(dev, c_int), h)
+    if (rc /= 0) h = c_null_ptr
+  end function handle
+
+  function nvml_common_ancestor(dev1, dev2) result(level)
+    !! NVML topology common-ancestor level for a device pair; -1 on error.
+    integer, intent(in) :: dev1, dev2
+    integer :: level
+    integer(c_int) :: lvl, rc
+    type(c_ptr) :: h1, h2
+    level = -1
+    if (.not. nvml_available()) return
+    h1 = handle(dev1); h2 = handle(dev2)
+    rc = nvmlDeviceGetTopologyCommonAncestor(h1, h2, lvl)
+    if (rc == 0) level = lvl
+  end function nvml_common_ancestor
+
+  function nvml_nvlink_active(dev) result(active)
+    !! .true. when ANY NVLink link on `dev` reports active. Cards without
+    !! NVLink return NOT_SUPPORTED per link -> .false.
+    integer, intent(in) :: dev
+    logical :: active
+    integer(c_int) :: state, rc
+    integer :: link
+    type(c_ptr) :: h
+    active = .false.
+    if (.not. nvml_available()) return
+    h = handle(dev)
+    do link = 0, 17            ! NVML_NVLINK_MAX_LINKS - 1
+      rc = nvmlDeviceGetNvLinkState(h, int(link, c_int), state)
+      if (rc == 0 .and. state == 1) then
+        active = .true.
+        return
+      end if
+    end do
+  end function nvml_nvlink_active
+
+  function nvml_p2p_status(dev1, dev2) result(ok)
+    !! .true. when NVML reports P2P WRITE status OK between the pair.
+    integer, intent(in) :: dev1, dev2
+    logical :: ok
+    integer(c_int) :: status, rc
+    type(c_ptr) :: h1, h2
+    ok = .false.
+    if (.not. nvml_available()) return
+    h1 = handle(dev1); h2 = handle(dev2)
+    rc = nvmlDeviceGetP2PStatus(h1, h2, int(NVML_P2P_CAPS_WRITE, c_int), status)
+    ok = (rc == 0 .and. status == NVML_P2P_STATUS_OK)
+  end function nvml_p2p_status
+
+  function nvml_temperature_c(dev) result(temp)
+    !! GPU core temperature in Celsius; -1 on error.
+    integer, intent(in) :: dev
+    integer :: temp
+    integer(c_int) :: t, rc
+    temp = -1
+    if (.not. nvml_available()) return
+    rc = nvmlDeviceGetTemperature(handle(dev), 0_c_int, t)
+    if (rc == 0) temp = t
+  end function nvml_temperature_c
+
+  function nvml_clock_sm_mhz(dev) result(mhz)
+    !! Current SM clock in MHz (NVML_CLOCK_SM = 1); -1 on error. The
+    !! doctor prints it because NCCL-only load does not boost A100s
+    !! (docs/platform-notes.md P1) and every bandwidth figure depends on it.
+    integer, intent(in) :: dev
+    integer :: mhz
+    integer(c_int) :: m, rc
+    mhz = -1
+    if (.not. nvml_available()) return
+    rc = nvmlDeviceGetClockInfo(handle(dev), 1_c_int, m)
+    if (rc == 0) mhz = m
+  end function nvml_clock_sm_mhz
+
+  function nvml_max_clock_sm_mhz(dev) result(mhz)
+    !! Maximum SM clock in MHz; -1 on error.
+    integer, intent(in) :: dev
+    integer :: mhz
+    integer(c_int) :: m, rc
+    mhz = -1
+    if (.not. nvml_available()) return
+    rc = nvmlDeviceGetMaxClockInfo(handle(dev), 1_c_int, m)
+    if (rc == 0) mhz = m
+  end function nvml_max_clock_sm_mhz
+
+  function nvml_power_mw(dev) result(mw)
+    !! Board power draw in milliwatts; -1 on error.
+    integer, intent(in) :: dev
+    integer :: mw
+    integer(c_int) :: p, rc
+    mw = -1
+    if (.not. nvml_available()) return
+    rc = nvmlDeviceGetPowerUsage(handle(dev), p)
+    if (rc == 0) mw = p
+  end function nvml_power_mw
+
+  subroutine nvml_pcie_link(dev, gen, width)
+    !! Current PCIe link generation and lane width for `dev` (bench CSV
+    !! labeling); -1 on error or when NVML is unavailable.
+    integer, intent(in)  :: dev
+    integer, intent(out) :: gen, width
+    integer(c_int) :: g, w, rc
+    type(c_ptr) :: h
+    gen = -1; width = -1
+    if (.not. nvml_available()) return
+    h = handle(dev)
+    rc = nvmlDeviceGetCurrPcieLinkGeneration(h, g)
+    if (rc == 0) gen = g
+    rc = nvmlDeviceGetCurrPcieLinkWidth(h, w)
+    if (rc == 0) width = w
+  end subroutine nvml_pcie_link
+
+  subroutine nvml_utilization(dev, gpu_pct, mem_pct)
+    !! GPU and memory utilization percentages; -1 on error.
+    integer, intent(in)  :: dev
+    integer, intent(out) :: gpu_pct, mem_pct
+    integer(c_int) :: util(2), rc
+    gpu_pct = -1; mem_pct = -1
+    if (.not. nvml_available()) return
+    rc = nvmlDeviceGetUtilizationRates(handle(dev), util)
+    if (rc == 0) then
+      gpu_pct = util(1)
+      mem_pct = util(2)
+    end if
+  end subroutine nvml_utilization
+
+end module edc_nvml

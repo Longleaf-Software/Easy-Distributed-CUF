@@ -1,0 +1,143 @@
+module edc_env
+  !! Process-environment and libc helpers: the ONE module that binds
+  !! libc (bind(C)). Everything else stays plain Fortran.
+  !!
+  !! Used for the NCCL environment policy (NCCL_MIN_NCHANNELS,
+  !! NCCL_P2P_DISABLE — both must be set before the process's first NCCL
+  !! call), for the host-verdict cache
+  !! (atomic rename, unlink, pid) and for the pre-init probe's watchdog
+  !! (alarm). Shell quoting for the few `execute_command_line` calls lives
+  !! here too.
+  use, intrinsic :: iso_c_binding, only: c_char, c_int, c_null_char
+  implicit none
+  private
+
+  public :: set_env, unset_env, env_is_set, env_value
+  public :: c_alarm, c_getpid, c_geteuid, file_rename, file_unlink, c_sleep
+  public :: shell_squote
+
+  interface
+    function c_setenv(name, value, overwrite) bind(C, name='setenv') result(rc)
+      import :: c_char, c_int
+      character(kind=c_char), intent(in) :: name(*), value(*)
+      integer(c_int), value :: overwrite
+      integer(c_int) :: rc
+    end function c_setenv
+    function c_unsetenv(name) bind(C, name='unsetenv') result(rc)
+      import :: c_char, c_int
+      character(kind=c_char), intent(in) :: name(*)
+      integer(c_int) :: rc
+    end function c_unsetenv
+    function c_alarm(seconds) bind(C, name='alarm') result(remaining)
+      !! Schedule SIGALRM in `seconds` (0 cancels). The default action
+      !! terminates the process: the pre-init probe's self-watchdog.
+      import :: c_int
+      integer(c_int), value :: seconds
+      integer(c_int) :: remaining
+    end function c_alarm
+    function c_getpid() bind(C, name='getpid') result(pid)
+      import :: c_int
+      integer(c_int) :: pid
+    end function c_getpid
+    function c_geteuid() bind(C, name='geteuid') result(uid)
+      import :: c_int
+      integer(c_int) :: uid
+    end function c_geteuid
+    function c_sleep(seconds) bind(C, name='sleep') result(remaining)
+      import :: c_int
+      integer(c_int), value :: seconds
+      integer(c_int) :: remaining
+    end function c_sleep
+    function c_rename(old, new) bind(C, name='rename') result(rc)
+      import :: c_char, c_int
+      character(kind=c_char), intent(in) :: old(*), new(*)
+      integer(c_int) :: rc
+    end function c_rename
+    function c_unlink(path) bind(C, name='unlink') result(rc)
+      import :: c_char, c_int
+      character(kind=c_char), intent(in) :: path(*)
+      integer(c_int) :: rc
+    end function c_unlink
+  end interface
+
+contains
+
+  subroutine set_env(name, value, overwrite)
+    !! setenv(name, value, overwrite); overwrite defaults to .true.
+    character(*), intent(in)           :: name, value
+    logical,      intent(in), optional :: overwrite
+    integer(c_int) :: ov, rc
+    ov = 1
+    if (present(overwrite)) ov = merge(1_c_int, 0_c_int, overwrite)
+    rc = c_setenv(trim(name)//c_null_char, trim(value)//c_null_char, ov)
+    if (rc /= 0) print *, 'edc WARNING: setenv(', trim(name), ') failed'
+  end subroutine set_env
+
+  subroutine unset_env(name)
+    !! unsetenv(name); silent when the name was not set.
+    character(*), intent(in) :: name
+    integer(c_int) :: rc
+    rc = c_unsetenv(trim(name)//c_null_char)
+  end subroutine unset_env
+
+  function env_is_set(name) result(isset)
+    !! .true. when `name` exists in the environment (even if empty).
+    character(*), intent(in) :: name
+    logical :: isset
+    integer :: status
+    call get_environment_variable(trim(name), status=status)
+    isset = (status == 0 .or. status == -1)   ! -1 = present but truncated
+  end function env_is_set
+
+  function env_value(name) result(val)
+    !! The value of `name`, or '' when unset. Buffer sized so realistic
+    !! filesystem paths never truncate (a >256-char
+    !! EDC_TUNE_CACHE was silently dropped, sending the tuning
+    !! cache to the default location).
+    character(*), intent(in) :: name
+    character(:), allocatable :: val
+    character(4096) :: buf
+    integer :: length, status
+    buf = ''
+    call get_environment_variable(trim(name), value=buf, length=length, &
+                                  status=status)
+    if (status /= 0) then
+      val = ''
+    else
+      val = trim(buf)
+    end if
+  end function env_value
+
+  function file_rename(old, new) result(ok)
+    !! rename(2): atomic replace within one filesystem.
+    character(*), intent(in) :: old, new
+    logical :: ok
+    ok = (c_rename(trim(old)//c_null_char, trim(new)//c_null_char) == 0)
+  end function file_rename
+
+  function file_unlink(path) result(ok)
+    !! unlink(2); .false. when the file did not exist or could not be removed.
+    character(*), intent(in) :: path
+    logical :: ok
+    ok = (c_unlink(trim(path)//c_null_char) == 0)
+  end function file_unlink
+
+  function shell_squote(s) result(q)
+    !! POSIX-safe single-quoting for execute_command_line: wrap in ',
+    !! embedded ' becomes '\''. Double-quoting would still let the shell
+    !! expand $var and backticks from user-controlled paths.
+    character(*), intent(in)  :: s
+    character(:), allocatable :: q
+    integer :: i
+    q = "'"
+    do i = 1, len(s)
+      if (s(i:i) == "'") then
+        q = q//"'\''"
+      else
+        q = q//s(i:i)
+      end if
+    end do
+    q = q//"'"
+  end function shell_squote
+
+end module edc_env

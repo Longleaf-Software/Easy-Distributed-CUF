@@ -1,0 +1,603 @@
+module edc_comm
+  !! The communicator object: owns one NCCL communicator, one CUDA stream,
+  !! and one device id per rank, for the single-process multi-GPU model
+  !! (one thread loops over GPUs; NCCL P2P_DIRECT path).
+  !!
+  !! Device-context policy: procedures that touch a rank set that rank's
+  !! device via cudaSetDevice and do NOT save/restore the previous device.
+  !! Ranks are 0-based everywhere in the public API.
+  use cudafor
+  use nccl, only: ncclComm, ncclResult, ncclSuccess, ncclInProgress, ncclGetErrorString, &
+                  ncclCommInitAll, ncclCommFinalize, ncclCommDestroy, ncclCommAbort, &
+                  ncclCommGetAsyncError   ! only-list (SDK-floor audited)
+  use edc_kinds
+  use edc_env
+  use edc_discovery
+  use edc_probe
+  use edc_host
+  use edc_config, only: config_t => config
+  implicit none
+
+  !> Bound on destroy()'s finalize poll for non-blocking communicators
+  !> (seconds; matches create_from_mpi's init poll). Not env-tunable in 1.0.
+  real(8), parameter, private :: EDC_FINALIZE_TIMEOUT_S = 120.0_8
+  private
+
+  public :: communicator
+
+  type :: communicator
+    private
+    type(ncclComm),            allocatable :: comms(:)
+    integer,                   allocatable :: devs(:)
+    integer(cuda_stream_kind), allocatable :: streams(:)
+    logical :: live = .false.
+    integer :: tier_id = TIER_UNKNOWN
+    ! Probe results, filled by the init probe (sentinels until then).
+    real    :: probed_bw = -1.0
+    logical :: p2p = .false.
+    logical :: correct = .false.
+    ! MPI mode (create_from_mpi): this process owns exactly ONE rank; the
+    ! storage arrays have size 1 and `rank` arguments must equal
+    ! my_world_rank. Sentinels (-1/0) signal single-process mode.
+    integer :: my_world_rank = -1
+    integer :: world_n = 0
+    ! the transport (1.1): NCCL (comms allocated) or HOSTMPI (no NCCL
+    ! handle; ht carries the MPI backend edc_mpi installed)
+    integer :: transport_id = EDC_TRANSPORT_NCCL
+    type(host_transport_t) :: ht
+  contains
+    procedure :: create_all
+    procedure :: destroy
+    procedure :: abort => abort_comm
+    procedure :: nranks
+    procedure :: device
+    procedure :: stream
+    procedure :: tier
+    procedure :: probed_bw_gbs
+    procedure :: p2p_ok
+    procedure :: correctness_ok
+    procedure :: is_live
+    procedure :: my_rank
+    procedure :: async_error
+    procedure :: raw               ! documented escape hatch: the raw ncclComm handle for mixing with raw NCCL calls
+    procedure :: adopt_mpi_rank    ! internal use (edc_mpi bootstrap)
+    procedure :: transport         ! EDC_TRANSPORT_NCCL / EDC_TRANSPORT_HOSTMPI (1.1)
+    procedure :: host_transport    ! the host-MPI backend record (internal use: the collectives)
+    procedure :: adopt_hostmpi_rank ! internal use (edc_mpi bootstrap, transport = HOSTMPI)
+  end type communicator
+
+contains
+
+  subroutine create_all(self, devices, stat, errmsg, config)
+    !! Create a clique communicator over `devices` (default: all visible
+    !! GPUs) with one CUDA stream per rank, via a single ncclCommInitAll.
+    !!
+    !! Zero-config wiring: before the production communicator is
+    !! created this runs (1) topology discovery + tier classification,
+    !! (2) the host policy (edc_host: PCIe channel default, the cached or
+    !! child-probed hazard verdict, NCCL_P2P_DISABLE=1 for a CORRUPT/HANG
+    !! verdict — all before this process's first NCCL call), (3) the
+    !! bandwidth + fp64-correctness probe on a throwaway clique (skipped
+    !! when EDC_SKIP_PROBE=1 or on 1-GPU cliques). A correctness failure
+    !! in (3) is final: stat = EDC_ECORRUPT, no communicator (NCCL cannot
+    !! switch transport after its first init).
+    !!
+    !! `config` is accepted and IGNORED on this path:
+    !! ncclCommInitAll takes no config. It participates only on the
+    !! create_from_mpi path (ncclCommInitRankConfig).
+    !!
+    !! Re-create contract (keep-alive): a REFUSED re-create — no
+    !! devices, or any requested id outside [0, device count), refused
+    !! with cudaErrorInvalidDevice — leaves a live communicator
+    !! UNTOUCHED and usable. A successful re-create destroys the old
+    !! clique exactly once. A BUILD failure after the teardown window
+    !! (discovery, probe, streams, ncclCommInitAll — including the
+    !! deliberately-unvalidated DUPLICATE-device case, kept as the only
+    !! deterministic exerciser of the InitAll cleanup branch) leaves the
+    !! object dead and clean, as before 1.0.
+    class(communicator), intent(inout)         :: self
+    integer,             intent(in),  optional :: devices(:)
+    integer,             intent(out), optional :: stat
+    character(*),        intent(out), optional :: errmsg
+    type(config_t),      intent(in),  optional :: config
+    integer :: n, i, istat, ndev
+    type(ncclResult) :: rc
+    type(gpu_topology) :: topo
+    type(probe_result) :: pres
+    type(host_verdict) :: hv
+    integer :: tier_found
+    logical :: skip_probe
+
+    ! ---- keep-alive: validation first, self untouched (refusals
+    ! must preserve a live clique) ----
+    istat = cudaGetDeviceCount(ndev)
+    call check_cuda(istat, 'create_all/cudaGetDeviceCount', -1, stat, errmsg)
+    if (istat /= cudaSuccess) return
+    if (present(devices)) then
+      n = size(devices)
+    else
+      n = ndev
+    end if
+    if (n < 1) then
+      call check_cuda(cudaErrorNoDevice, 'create_all/no devices', -1, stat, errmsg)
+      return
+    end if
+    if (present(devices)) then
+      if (any(devices < 0) .or. any(devices >= ndev)) then
+        call check_cuda(cudaErrorInvalidDevice, &
+             'create_all/device id outside [0, device count) — refused; '// &
+             'a live communicator survives', -1, stat, errmsg)
+        return
+      end if
+    end if
+
+    ! ---- teardown window: every refusal is decided; from here on a
+    ! failure is a build failure (dead+clean) ----
+    if (self%live) call self%destroy()
+
+    allocate(self%devs(n), self%comms(n), self%streams(n))
+    if (present(devices)) then
+      self%devs = devices
+    else
+      self%devs = [(i, i = 0, n-1)]
+    end if
+
+    ! ---- discovery + tier classification (always runs) ----
+    call discover(topo, self%devs, stat, errmsg)
+    if (present(stat)) then
+      if (stat /= 0) then
+        call release_storage(self)
+        return
+      end if
+    end if
+    tier_found = classify_tier(topo)
+
+    ! ---- host policy BEFORE this process's first NCCL call (the probe's
+    !      throwaway clique): NCCL reads its environment once, at first
+    !      init. ----
+    call apply_host_policy(self%devs, tier_found, hv)
+
+    ! ---- init probe (escape hatch honored) ----
+    skip_probe = (env_value('EDC_SKIP_PROBE') == '1')
+    if (n > 1 .and. .not. skip_probe) then
+      call run_probe(self%devs, pres, verbose=.false., stat=stat, errmsg=errmsg)
+      if (present(stat)) then
+        if (stat /= 0) then
+          call release_storage(self)
+          return
+        end if
+      end if
+    end if
+
+    ! ---- tier second opinion without NVML ----
+    if (pres%ran) tier_found = confirm_tier_by_bandwidth(tier_found, pres%bw_gbs_64mb, n)
+
+    ! ---- corruption in THIS process is final: no communicator, no
+    !      "proceeding unsafe". The cached host verdict (if any) is dropped
+    !      so the next start re-probes in a child. ----
+    if (pres%ran .and. .not. pres%correctness_ok) then
+      call host_invalidate(self%devs)
+      call release_storage(self)
+      call edc_fail(EDC_ECORRUPT, 'create_all', &
+        'the init probe found fp64 DATA CORRUPTION over the current NCCL transport'// &
+        '; no communicator was created. Relaunch with '// &
+        'NCCL_P2P_DISABLE=1 <program> and run edc_doctor', -1, stat, errmsg)
+      return
+    end if
+
+    do i = 1, n
+      istat = cudaSetDevice(self%devs(i))
+      if (istat == cudaSuccess) istat = cudaStreamCreate(self%streams(i))
+      if (istat /= cudaSuccess) then
+        block
+          integer :: j, jstat
+          do j = 1, i-1   ! destroy the streams already created — no leaks
+            jstat = cudaSetDevice(self%devs(j))
+            jstat = cudaStreamDestroy(self%streams(j))
+          end do
+        end block
+        call release_storage(self)
+        call check_cuda(istat, 'create_all/stream setup', i-1, stat, errmsg)
+        return
+      end if
+    end do
+
+    rc = ncclCommInitAll(self%comms, n, self%devs)
+    if (rc /= ncclSuccess) then
+      do i = 1, n
+        istat = cudaSetDevice(self%devs(i))
+        istat = cudaStreamDestroy(self%streams(i))
+      end do
+      call release_storage(self)
+      call check(rc, 'create_all/ncclCommInitAll', -1, stat, errmsg)
+      return
+    end if
+
+    self%live = .true.
+
+    ! ---- record discovery + probe results on the communicator ----
+    self%tier_id   = tier_found
+    self%p2p       = topo%p2p_all
+    if (pres%ran) then
+      self%probed_bw = pres%bw_gbs_64mb
+      self%correct   = pres%correctness_ok
+    end if
+
+    ! ---- heterogeneity: warn once, proceed (correctness is proven on
+    !      mixed cards; the warning is about performance partitioning) ----
+    if (.not. topo%homogeneous) then
+      print *, 'edc WARNING: heterogeneous GPU clique — static work'
+      print *, 'partitioning will be uneven (correctness is unaffected):'
+      do i = 1, n
+        print '(a,i0,a,a,a,i0,a,i0)', '   rank ', i-1, ': ', &
+          trim(topo%names(i)), '  cc', topo%cc_major(i), '.', topo%cc_minor(i)
+      end do
+    end if
+
+    if (present(stat))   stat = 0
+    if (present(errmsg)) errmsg = ''
+  end subroutine create_all
+
+  subroutine destroy(self)
+    !! Finalize then destroy every rank's NCCL communicator, destroy the
+    !! streams, release storage. Best-effort: never raises.
+    !!
+    !! Non-blocking communicators (create_from_mpi with blocking=.false.):
+    !! ncclCommFinalize returns ncclInProgress and completes asynchronously,
+    !! so destroy() POLLS ncclCommGetAsyncError until finalize completes,
+    !! bounded by EDC_FINALIZE_TIMEOUT_S (120 s, the same bound as the init
+    !! poll) — destroy() may therefore WAIT for peers to reach their own
+    !! destroy(). Finalize completing with success -> ncclCommDestroy; any
+    !! other outcome (finalize error, async error, poll expiry) ->
+    !! ncclCommAbort + one 'edc WARNING' line, never Destroy on a comm that
+    !! is still in progress (that was the pre-1.0 "invalid argument" leak).
+    !! Blocking comms finalize synchronously and never enter the poll.
+    class(communicator), intent(inout) :: self
+    integer :: i, istat
+    integer(8) :: t0, t1, trate
+    type(ncclResult) :: rc, arc
+    type(ncclResult), allocatable :: fin(:)
+
+#ifdef EDC_DEBUG
+    if (group_depth /= 0) then
+      print *, 'edc DEBUG: destroy() called inside an open group'
+      error stop
+    end if
+#endif
+    if (.not. self%live) return
+    if (self%transport_id == EDC_TRANSPORT_HOSTMPI) then
+      if (associated(self%ht%ctl)) call self%ht%ctl(self%ht%commval, -1)   ! free the dup'd MPI comm
+      do i = 1, size(self%streams)
+        istat = cudaSetDevice(self%devs(i))
+        istat = cudaStreamDestroy(self%streams(i))
+      end do
+      call release_storage(self)
+      return
+    end if
+
+    ! Loop 1: finalize every rank first (single-process cliques finalize
+    ! together; in MPI mode size(comms) == 1 and the poll below is the
+    ! only place a non-blocking comm can be in progress).
+    allocate(fin(size(self%comms)))
+    do i = 1, size(self%comms)
+      fin(i) = ncclCommFinalize(self%comms(i))
+      if (fin(i) /= ncclSuccess .and. fin(i) /= ncclInProgress) &
+        print *, 'edc WARNING: ncclCommFinalize rank', i-1, ':', &
+                 ncclGetErrorString(fin(i))
+    end do
+    ! Loop 2: per rank, poll an in-progress finalize to completion, then
+    ! Destroy on success or Abort on anything else.
+    do i = 1, size(self%comms)
+      arc = fin(i)
+      if (fin(i) == ncclInProgress) then
+        call system_clock(t0, trate)
+        do
+          rc = ncclCommGetAsyncError(self%comms(i), arc)
+          if (rc /= ncclSuccess) then
+            arc = rc            ! the query itself failed: treat as failure
+            exit
+          end if
+          if (arc /= ncclInProgress) exit   ! ncclSuccess or an async error
+          call system_clock(t1)
+          if (real(t1-t0, 8)/real(trate, 8) > EDC_FINALIZE_TIMEOUT_S) exit
+        end do
+      end if
+      if (arc == ncclSuccess) then
+        rc = ncclCommDestroy(self%comms(i))
+        if (rc /= ncclSuccess) &
+          print *, 'edc WARNING: ncclCommDestroy rank', i-1, ':', &
+                   ncclGetErrorString(rc)
+      else
+        rc = ncclCommAbort(self%comms(i))
+        if (arc == ncclInProgress) then
+          print '(a,i0,a,f0.0,a)', ' edc WARNING: finalize did not complete on rank ', i-1, &
+            ': still in progress after ', EDC_FINALIZE_TIMEOUT_S, &
+            ' s - communicator aborted; a peer has not issued matching collectives or destroy(); call sync(comm) before destroy()'
+        else
+          print '(a,i0,a,a,a)', ' edc WARNING: finalize did not complete on rank ', i-1, &
+            ': ', ncclGetErrorString(arc), ' - communicator aborted'
+        end if
+      end if
+    end do
+    deallocate(fin)
+    do i = 1, size(self%streams)
+      istat = cudaSetDevice(self%devs(i))
+      istat = cudaStreamDestroy(self%streams(i))
+    end do
+    call release_storage(self)
+  end subroutine destroy
+
+  subroutine abort_comm(self)
+    !! Emergency teardown: ncclCommAbort every rank (no finalize handshake),
+    !! then release local resources. For use after unrecoverable errors.
+    class(communicator), intent(inout) :: self
+    integer :: i, istat
+    type(ncclResult) :: rc
+
+    if (.not. self%live) return
+    if (self%transport_id == EDC_TRANSPORT_HOSTMPI) then
+      ! emergency: MPI_Abort the job (the halo engine's half-posted-group
+      ! release has no meaning without NCCL); never returns
+      if (associated(self%ht%ctl)) call self%ht%ctl(self%ht%commval, 1)
+      call release_storage(self)
+      return
+    end if
+    do i = 1, size(self%comms)
+      rc = ncclCommAbort(self%comms(i))
+    end do
+    do i = 1, size(self%streams)
+      istat = cudaSetDevice(self%devs(i))
+      istat = cudaStreamDestroy(self%streams(i))
+    end do
+    call release_storage(self)
+  end subroutine abort_comm
+
+  pure function transport(self)
+    !! The communicator's transport id (EDC_TRANSPORT_NCCL / _HOSTMPI).
+    class(communicator), intent(in) :: self
+    integer :: transport
+    transport = self%transport_id
+  end function transport
+
+  function host_transport(self) result(ht)
+    !! The host-MPI backend record (commval + the procedure pointers
+    !! edc_mpi installed); meaningful only when transport() == HOSTMPI.
+    class(communicator), intent(in) :: self
+    type(host_transport_t) :: ht
+    ht = self%ht
+  end function host_transport
+
+  pure function nranks(self)
+    !! Number of ranks in the communicator; 0 when not live. In MPI mode
+    !! this is the WORLD size (this process stores only its own rank).
+    class(communicator), intent(in) :: self
+    integer :: nranks
+    nranks = 0
+    if (self%live) then
+      if (self%my_world_rank >= 0) then
+        nranks = self%world_n
+      else
+        nranks = size(self%comms)
+      end if
+    end if
+  end function nranks
+
+  pure function my_rank(self)
+    !! MPI mode: this process's world rank (the only valid `rank`
+    !! argument). Single-process mode: -1 (every rank is local).
+    class(communicator), intent(in) :: self
+    integer :: my_rank
+    my_rank = self%my_world_rank
+  end function my_rank
+
+  pure function idx(self, rank)
+    !! Map a 0-based public rank to the storage index (MPI mode stores
+    !! exactly one rank at index 1).
+    class(communicator), intent(in) :: self
+    integer,             intent(in) :: rank
+    integer :: idx
+    if (self%my_world_rank >= 0) then
+      idx = 1
+    else
+      idx = rank + 1
+    end if
+  end function idx
+
+  function device(self, rank)
+    !! CUDA device id owned by 0-based `rank`.
+    class(communicator), intent(in) :: self
+    integer,             intent(in) :: rank
+    integer :: device
+#ifdef EDC_DEBUG
+    call bounds_guard(self, rank, 'device')
+#endif
+    device = self%devs(idx(self, rank))
+  end function device
+
+  function stream(self, rank)
+    !! The rank-owned CUDA stream collectives default to.
+    class(communicator), intent(in) :: self
+    integer,             intent(in) :: rank
+    integer(cuda_stream_kind) :: stream
+#ifdef EDC_DEBUG
+    call bounds_guard(self, rank, 'stream')
+#endif
+    stream = self%streams(idx(self, rank))
+  end function stream
+
+  pure function tier(self)
+    !! Detected interconnect tier (TIER_* constant); TIER_UNKNOWN until the
+    !! The init probe fills it.
+    class(communicator), intent(in) :: self
+    integer :: tier
+    tier = self%tier_id
+  end function tier
+
+  pure function probed_bw_gbs(self)
+    !! Best probe-measured bandwidth in GB/s; -1.0 sentinel when unprobed.
+    class(communicator), intent(in) :: self
+    real :: probed_bw_gbs
+    probed_bw_gbs = self%probed_bw
+  end function probed_bw_gbs
+
+  pure function p2p_ok(self)
+    !! Whether peer access exists between all clique members.
+    class(communicator), intent(in) :: self
+    logical :: p2p_ok
+    p2p_ok = self%p2p
+  end function p2p_ok
+
+  pure function correctness_ok(self)
+    !! Whether the init probe's fp64 every-element round-trip passed.
+    class(communicator), intent(in) :: self
+    logical :: correctness_ok
+    correctness_ok = self%correct
+  end function correctness_ok
+
+  pure function is_live(self)
+    class(communicator), intent(in) :: self
+    logical :: is_live
+    is_live = self%live
+  end function is_live
+
+  function raw(self, rank)
+    !! The underlying type(ncclComm) handle for 0-based `rank` — the
+    !! DOCUMENTED escape hatch for mixing raw NCCL calls with the
+    !! wrapper (e.g. ncclAllToAll on SDKs whose nccl.mod binds it): pair it
+    !! with stream(rank)/device(rank), issue inside begin_group/end_group,
+    !! and expect the raw NCCL surface to be SDK-dependent and outside
+    !! edc's semver.
+    class(communicator), intent(in) :: self
+    integer,             intent(in) :: rank
+    type(ncclComm) :: raw
+#ifdef EDC_DEBUG
+    call bounds_guard(self, rank, 'raw')
+#endif
+    if (.not. allocated(self%comms)) return          ! host-MPI transport: no NCCL handle
+    raw = self%comms(idx(self, rank))
+  end function raw
+
+  function async_error(self, rank) result(code)
+    !! Raw NCCL async-error enum for `rank`'s communicator
+    !! (ncclCommGetAsyncError): 0 = healthy, nonzero = the failure code,
+    !! -1 = the query itself failed. For non-blocking configs this is how
+    !! in-progress/failed states surface; on failure call abort().
+    class(communicator), intent(in) :: self
+    integer,             intent(in) :: rank
+    integer :: code
+    type(ncclResult) :: rc, ae
+#ifdef EDC_DEBUG
+    call bounds_guard(self, rank, 'async_error')
+#endif
+    if (.not. allocated(self%comms)) then            ! host-MPI transport: always healthy
+      code = 0
+      return
+    end if
+    rc = ncclCommGetAsyncError(self%comms(idx(self, rank)), ae)
+    if (rc /= ncclSuccess) then
+      code = -1
+    else
+      code = ae%member
+    end if
+  end function async_error
+
+  subroutine adopt_mpi_rank(self, world_rank, world_size, dev, strm, handle, &
+                            tier, bw_gbs, p2p_ok, correctness_ok)
+    !! Internal: called by edc_mpi's create_from_mpi after the
+    !! MPI/NCCL bootstrap to hand this process's single rank to the
+    !! communicator object. This is the transactional INSTALL step —
+    !! the destroy below runs only after create_from_mpi's world-wide
+    !! agreement AND the full successful build of the new rank, so a
+    !! refused or failed create never reaches it and the old
+    !! communicator survives on this rank (keep-alive, structural
+    !! here; see create_from_mpi's contract note for the cross-rank
+    !! scope of that promise).
+    class(communicator), intent(inout) :: self
+    integer,                   intent(in) :: world_rank, world_size, dev
+    integer(cuda_stream_kind), intent(in) :: strm
+    type(ncclComm),            intent(in) :: handle
+    integer, intent(in) :: tier
+    real,    intent(in) :: bw_gbs
+    logical, intent(in) :: p2p_ok, correctness_ok
+    if (self%live) call self%destroy()
+    allocate(self%comms(1), self%devs(1), self%streams(1))
+    self%comms(1)      = handle
+    self%devs(1)       = dev
+    self%streams(1)    = strm
+    self%my_world_rank = world_rank
+    self%world_n       = world_size
+    self%tier_id       = tier
+    self%probed_bw     = bw_gbs
+    self%p2p           = p2p_ok
+    self%correct       = correctness_ok
+    self%live          = .true.
+  end subroutine adopt_mpi_rank
+
+  subroutine adopt_hostmpi_rank(self, world_rank, world_size, dev, strm, ht, tier)
+    !! Internal: the INSTALL step of create_from_mpi's host-MPI transport
+    !! (1.1) -- no NCCL handle; `ht` is the MPI backend (the dup'd
+    !! communicator's integer handle + edc_mpi's procedure pointers).
+    !! The transport is trusted by construction (host memory + MPI; no
+    !! P2P corruption class), so correctness_ok() is .true. and the
+    !! bandwidth sentinel stays -1.
+    class(communicator), intent(inout) :: self
+    integer,                   intent(in) :: world_rank, world_size, dev, tier
+    integer(cuda_stream_kind), intent(in) :: strm
+    type(host_transport_t),    intent(in) :: ht
+    if (self%live) call self%destroy()
+    allocate(self%devs(1), self%streams(1))
+    self%devs(1)       = dev
+    self%streams(1)    = strm
+    self%my_world_rank = world_rank
+    self%world_n       = world_size
+    self%tier_id       = tier
+    self%probed_bw     = -1.0
+    self%p2p           = .false.
+    self%correct       = .true.
+    self%transport_id  = EDC_TRANSPORT_HOSTMPI
+    self%ht            = ht
+    self%live          = .true.
+  end subroutine adopt_hostmpi_rank
+
+  subroutine release_storage(self)
+    class(communicator), intent(inout) :: self
+    if (allocated(self%comms))   deallocate(self%comms)
+    if (allocated(self%devs))    deallocate(self%devs)
+    if (allocated(self%streams)) deallocate(self%streams)
+    self%live          = .false.
+    self%tier_id       = TIER_UNKNOWN
+    self%probed_bw     = -1.0
+    self%p2p           = .false.
+    self%correct       = .false.
+    self%my_world_rank = -1
+    self%world_n       = 0
+    self%transport_id  = EDC_TRANSPORT_NCCL
+    self%ht%commval    = -1
+    self%ht%p2p  => null()
+    self%ht%coll => null()
+    self%ht%ctl  => null()
+  end subroutine release_storage
+
+#ifdef EDC_DEBUG
+  subroutine bounds_guard(self, rank, where)
+    class(communicator), intent(in) :: self
+    integer,             intent(in) :: rank
+    character(*),        intent(in) :: where
+    if (.not. self%live) then
+      print *, 'edc DEBUG: ', where, ' on a dead communicator'
+      error stop
+    end if
+    if (self%my_world_rank >= 0) then
+      if (rank /= self%my_world_rank) then
+        print *, 'edc DEBUG: rank ', rank, ' is not this process''s ', &
+                 'rank (', self%my_world_rank, ') in ', where
+        error stop
+      end if
+    else if (rank < 0 .or. rank >= size(self%devs)) then
+      print *, 'edc DEBUG: rank ', rank, ' out of range in ', where
+      error stop
+    end if
+  end subroutine bounds_guard
+#endif
+
+end module edc_comm

@@ -1,0 +1,618 @@
+module edc_halo_grid
+  !! Host-only geometry for the 3D block decomposition: process-grid
+  !! factorization and heuristic choice, rank<->coordinate maps, uneven
+  !! block ranges, neighbor lookup, and creation-time validation.
+  !!
+  !! Pure host logic — no CUDA, no NCCL. Everything here is deterministic
+  !! and exhaustively testable without a GPU (t50). Conventions: coords are
+  !! 1-based, ranks 0-based, mapping is column-major (coords(1)
+  !! fastest); a neighbor of -1 means "off the domain edge".
+  use, intrinsic :: iso_fortran_env, only: int64
+  implicit none
+  private
+
+  public :: choose_pdims, block_range, rank_from_coords, coords_from_rank
+  public :: neighbor_rank, validate_grid
+  public :: halo_fail, halo_ok, halo_code_name
+  public :: EDC_HALO_EINVAL, EDC_HALO_EGRID, EDC_HALO_EWIDTH, EDC_HALO_EGROUP, &
+            EDC_HALO_EDEAD, EDC_HALO_ESHAPE, EDC_HALO_EALLOC, EDC_HALO_EFACE, &
+            EDC_HALO_ECUTS, &
+            EDC_HALO_EDIGEST, EDC_HALO_EBUF, EDC_HALO_EPEER
+  ! explicit-cut geometry (1.1): pure host functions shared by decomp_create
+  ! and the CPU test t80, so the geometry the library builds IS the geometry
+  ! the test proves (symmetry + corner completeness for any rank count).
+  public :: cut_block, cut_alloc, cut_xrange, cut_validate, cut_crc
+  public :: cut_rank_geometry, cut_face
+
+  !> Halo-layer error codes reported through `stat`. The same stat channel
+  !> also carries raw NCCL result enums (0-7) and raw CUDA runtime error
+  !> codes (which occupy 1..~10000, e.g. cudaErrorDeviceUninitialized=201),
+  !> so these constants live at 20001+ — genuinely clear of both. (The
+  !> original 201-207 values collided with live CUDA codes.)
+  integer, parameter :: EDC_HALO_EINVAL = 20001 !! bad argument value (or tune_mode divergent across MPI ranks)
+  integer, parameter :: EDC_HALO_EGRID  = 20002 !! grid description inconsistent - locally (pdims/nranks/gdims) or divergent across MPI ranks (gdims/halo/periodic/pdims)
+  integer, parameter :: EDC_HALO_EWIDTH = 20003 !! halo wider than nearest-neighbor slab
+  integer, parameter :: EDC_HALO_EGROUP = 20004 !! call form needs the grouped begin/end pattern
+  integer, parameter :: EDC_HALO_EDEAD  = 20005 !! operation on a dead decomp
+  integer, parameter :: EDC_HALO_ESHAPE = 20006 !! field shape /= decomp shape
+  integer, parameter :: EDC_HALO_EALLOC = 20007 !! workspace allocation failed
+  integer, parameter :: EDC_HALO_EFACE  = 20008 !! cross-rank face exceeds the
+                                               !! 2**31-1 element count bound
+                                               !! (counts traverse the
+                                               !! default-integer size() path)
+  integer, parameter :: EDC_HALO_ECUTS  = 20009 !! malformed explicit cut list (size, order,
+                                               !! bounds, an interior empty block)
+  integer, parameter :: EDC_HALO_EDIGEST = 20010 !! a received message failed its in-band integrity
+                                                  !! digest (corrupted in transit or from the wrong peer);
+                                                  !! the payload was not unpacked (1.1)
+  integer, parameter :: EDC_HALO_EBUF   = 20011 !! exchange_buffers caller contract violated (counts,
+                                                  !! headroom, a zero-length live slot, two live slots
+                                                  !! naming one peer; see errmsg) (1.1)
+  integer, parameter :: EDC_HALO_EPEER  = 20012 !! exchange_buffers peer is not -1 or a process-grid
+                                                  !! neighbour of this rank (1.1)
+
+contains
+
+  subroutine halo_fail(code, where, msg, stat, errmsg)
+    !! check() policy for halo-layer errors: report through stat/errmsg
+    !! when present, else print and error stop.
+    integer,      intent(in)            :: code
+    character(*), intent(in)            :: where, msg
+    integer,      intent(out), optional :: stat
+    character(*), intent(out), optional :: errmsg
+    if (present(stat)) then
+      stat = code
+      if (present(errmsg)) errmsg = trim(where)//': '//trim(msg)
+    else
+      print *, 'edc FATAL: ', trim(where), ': ', trim(msg)
+      error stop
+    end if
+  end subroutine halo_fail
+
+  function halo_code_name(code) result(name)
+    !! Symbolic name of a halo-layer stat code ('' for raw codes).
+    integer, intent(in) :: code
+    character(:), allocatable :: name
+    select case (code)
+    case (EDC_HALO_EINVAL); name = 'EDC_HALO_EINVAL'
+    case (EDC_HALO_EGRID);  name = 'EDC_HALO_EGRID'
+    case (EDC_HALO_EWIDTH); name = 'EDC_HALO_EWIDTH'
+    case (EDC_HALO_EGROUP); name = 'EDC_HALO_EGROUP'
+    case (EDC_HALO_EDEAD);  name = 'EDC_HALO_EDEAD'
+    case (EDC_HALO_ESHAPE); name = 'EDC_HALO_ESHAPE'
+    case (EDC_HALO_EALLOC); name = 'EDC_HALO_EALLOC'
+    case (EDC_HALO_EFACE);  name = 'EDC_HALO_EFACE'
+    case (EDC_HALO_ECUTS);  name = 'EDC_HALO_ECUTS'
+    case (EDC_HALO_EDIGEST); name = 'EDC_HALO_EDIGEST'
+    case (EDC_HALO_EBUF);   name = 'EDC_HALO_EBUF'
+    case (EDC_HALO_EPEER);  name = 'EDC_HALO_EPEER'
+    case default;           name = ''
+    end select
+  end function halo_code_name
+
+  subroutine halo_ok(stat, errmsg)
+    !! Success path for the stat/errmsg convention.
+    integer,      intent(out), optional :: stat
+    character(*), intent(out), optional :: errmsg
+    if (present(stat))   stat = 0
+    if (present(errmsg)) errmsg = ''
+  end subroutine halo_ok
+
+  pure subroutine block_range(g, p, c, lo, hi)
+    !! Owned index range (1-based, inclusive) of block `c` of `p` along an
+    !! axis of `g` cells. Uneven split: the first mod(g,p) blocks own one
+    !! extra cell, so block sizes differ by at most one.
+    integer, intent(in)  :: g, p, c
+    integer, intent(out) :: lo, hi
+    integer :: base, rem
+    base = g / p
+    rem  = mod(g, p)
+    if (c <= rem) then
+      lo = (c - 1) * (base + 1) + 1
+      hi = lo + base
+    else
+      lo = rem * (base + 1) + (c - 1 - rem) * base + 1
+      hi = lo + base - 1
+    end if
+  end subroutine block_range
+
+  pure function rank_from_coords(pdims, coords) result(rank)
+    !! Column-major process-grid mapping: 1-based coords -> 0-based rank.
+    integer, intent(in) :: pdims(3), coords(3)
+    integer :: rank
+    rank = (coords(1) - 1) + pdims(1) * ((coords(2) - 1) + pdims(2) * (coords(3) - 1))
+  end function rank_from_coords
+
+  pure function coords_from_rank(pdims, rank) result(coords)
+    !! Inverse of rank_from_coords.
+    integer, intent(in) :: pdims(3), rank
+    integer :: coords(3)
+    coords(1) = mod(rank, pdims(1)) + 1
+    coords(2) = mod(rank / pdims(1), pdims(2)) + 1
+    coords(3) = rank / (pdims(1) * pdims(2)) + 1
+  end function coords_from_rank
+
+  pure function neighbor_rank(pdims, coords, axis, dir, periodic) result(nbr)
+    !! Global rank of the neighbor `dir` steps (-1 = low side, +1 = high
+    !! side) along `axis`, honoring periodic wrap; -1 = off the domain
+    !! edge. With pdims(axis) == 1 and periodic, the neighbor is self.
+    integer, intent(in) :: pdims(3), coords(3), axis, dir
+    logical, intent(in) :: periodic
+    integer :: nbr, c(3)
+    c = coords
+    c(axis) = c(axis) + dir
+    if (c(axis) < 1 .or. c(axis) > pdims(axis)) then
+      if (.not. periodic) then
+        nbr = -1
+        return
+      end if
+      c(axis) = modulo(c(axis) - 1, pdims(axis)) + 1
+    end if
+    nbr = rank_from_coords(pdims, c)
+  end function neighbor_rank
+
+  subroutine validate_grid(gdims, pdims, halo, nranks, stat, errmsg)
+    !! Creation-time validation, cuDecomp-style hard bounds:
+    !! positive extents, pdims product == nranks, no empty subdomains, and
+    !! the nearest-neighbor halo bound — halo(a) may not exceed the
+    !! SMALLEST owned extent along a (floor(g/p)); with pdims(a) == 1 the
+    !! periodic self-wrap bound is halo(a) <= gdims(a).
+    integer,      intent(in)            :: gdims(3), pdims(3), halo(3), nranks
+    integer,      intent(out), optional :: stat
+    character(*), intent(out), optional :: errmsg
+    integer :: a
+
+    do a = 1, 3
+      if (gdims(a) < 1 .or. halo(a) < 0 .or. pdims(a) < 1) then
+        call halo_fail(EDC_HALO_EINVAL, 'validate_grid', &
+             'gdims must be >= 1, halo >= 0, pdims >= 1 (axis '//itoa(a)//')', &
+             stat, errmsg)
+        return
+      end if
+    end do
+    if (product(pdims) /= nranks) then
+      call halo_fail(EDC_HALO_EGRID, 'validate_grid', &
+           'product(pdims) = '//itoa(product(pdims))// &
+           ' does not equal nranks = '//itoa(nranks), stat, errmsg)
+      return
+    end if
+    do a = 1, 3
+      if (pdims(a) > gdims(a)) then
+        call halo_fail(EDC_HALO_EGRID, 'validate_grid', &
+             'pdims('//itoa(a)//') = '//itoa(pdims(a))// &
+             ' exceeds gdims = '//itoa(gdims(a))//' (empty subdomains)', &
+             stat, errmsg)
+        return
+      end if
+      if (pdims(a) > 1) then
+        if (halo(a) > gdims(a) / pdims(a)) then
+          call halo_fail(EDC_HALO_EWIDTH, 'validate_grid', &
+               'halo('//itoa(a)//') = '//itoa(halo(a))// &
+               ' exceeds the smallest owned slab ('// &
+               itoa(gdims(a) / pdims(a))//') — nearest-neighbor exchange only', &
+               stat, errmsg)
+          return
+        end if
+      else
+        if (halo(a) > gdims(a)) then
+          call halo_fail(EDC_HALO_EWIDTH, 'validate_grid', &
+               'halo('//itoa(a)//') = '//itoa(halo(a))// &
+               ' exceeds gdims = '//itoa(gdims(a))//' (periodic self-wrap bound)', &
+               stat, errmsg)
+          return
+        end if
+      end if
+    end do
+    call halo_ok(stat, errmsg)
+  end subroutine validate_grid
+
+  subroutine choose_pdims(nranks, gdims, halo, pdims, stat, errmsg)
+    !! Deterministic process-grid heuristic, no measurement:
+    !! over all factor triples p1*p2*p3 == nranks that pass validate_grid,
+    !! minimize the total exchanged volume per rank per update — full-
+    !! extent faces, 2*halo(a)*prod_b((ceil(g(b)/p(b)) + 2*halo(b))) summed
+    !! over split axes. Ties prefer splitting axis 3 (then axis 2): those
+    !! faces are contiguous in Fortran layout and are sent direct.
+    integer,      intent(in)            :: nranks, gdims(3), halo(3)
+    integer,      intent(out)           :: pdims(3)
+    integer,      intent(out), optional :: stat
+    character(*), intent(out), optional :: errmsg
+    integer :: p1, p2, p3, q, cand(3), s
+    integer(int64) :: cost, best
+    logical :: found
+
+    if (nranks < 1) then
+      call halo_fail(EDC_HALO_EINVAL, 'choose_pdims', 'nranks must be >= 1', &
+                     stat, errmsg)
+      return
+    end if
+    ! candidate-independent argument validity FIRST, so bad gdims/halo
+    ! report EINVAL here exactly as they do on the explicit-pdims path —
+    ! not a misleading "no factorization fits" EGRID.
+    do p1 = 1, 3
+      if (gdims(p1) < 1 .or. halo(p1) < 0) then
+        call halo_fail(EDC_HALO_EINVAL, 'choose_pdims', &
+             'gdims must be >= 1 and halo >= 0 (axis '//itoa(p1)//')', &
+             stat, errmsg)
+        return
+      end if
+    end do
+
+    found = .false.
+    best  = huge(best)
+    pdims = 0
+    do p1 = 1, nranks
+      if (mod(nranks, p1) /= 0) cycle
+      q = nranks / p1
+      do p2 = 1, q
+        if (mod(q, p2) /= 0) cycle
+        p3 = q / p2
+        cand = [p1, p2, p3]
+        call validate_grid(gdims, cand, halo, nranks, stat=s)
+        if (s /= 0) cycle
+        cost = exchange_cost(cand)
+        if (.not. found .or. cost < best .or. &
+            (cost == best .and. prefer_axis3(cand, pdims))) then
+          found = .true.
+          best  = cost
+          pdims = cand
+        end if
+      end do
+    end do
+
+    if (.not. found) then
+      call halo_fail(EDC_HALO_EGRID, 'choose_pdims', &
+           'no factorization of nranks = '//itoa(nranks)// &
+           ' fits gdims/halo (every candidate leaves an empty or '// &
+           'too-thin subdomain)', stat, errmsg)
+      return
+    end if
+    call halo_ok(stat, errmsg)
+
+  contains
+
+    function exchange_cost(p) result(cost)
+      !! Elements exchanged per rank per full update, full-extent faces.
+      integer, intent(in) :: p(3)
+      integer(int64) :: cost
+      integer(int64) :: ext(3), face
+      integer :: a, b
+      do a = 1, 3
+        ext(a) = int((gdims(a) + p(a) - 1) / p(a), int64) + 2_int64 * halo(a)
+      end do
+      cost = 0
+      do a = 1, 3
+        if (p(a) == 1) cycle
+        face = 2_int64 * halo(a)
+        do b = 1, 3
+          if (b /= a) face = face * ext(b)
+        end do
+        cost = cost + face
+      end do
+    end function exchange_cost
+
+    pure function prefer_axis3(new, cur) result(better)
+      !! Tie-break: lexicographically larger (p3, p2) wins.
+      integer, intent(in) :: new(3), cur(3)
+      logical :: better
+      better = new(3) > cur(3) .or. (new(3) == cur(3) .and. new(2) > cur(2))
+    end function prefer_axis3
+
+  end subroutine choose_pdims
+
+
+  ! ================= explicit-cut geometry (1.1) =================
+  !
+  ! An explicit cut list cuts(0:p) on an axis of g cells gives block c the owned
+  ! range [cuts(c-1)+1, cuts(c)].  Unlike block_range it may leave cells UNOWNED
+  ! at either end (cuts(0) > 0 or cuts(p) < g: a global ghost ring no rank owns,
+  ! allocated as local padding by the edge rank when it falls inside the clip
+  ! range, never exchanged), it may leave the FIRST or LAST block empty or
+  ! narrower than the halo, and consumers with several index families share
+  ! ONE physical cut list shifted per family.  The rectangle rules below are
+  ! the ones the two ends of every pair must agree on without negotiation --
+  ! NCCL point-to-point has no tags, so a one-sided skip or a one-cell
+  ! disagreement silently mis-pairs every later message of that pair.
+
+  pure subroutine cut_block(cuts, c, lo, hi)
+    !! Owned range of block `c` (1-based) of cuts(0:p): [cuts(c-1)+1, cuts(c)];
+    !! an empty block is returned canonically as (1, 0).
+    integer, intent(in)  :: cuts(0:), c
+    integer, intent(out) :: lo, hi
+    lo = cuts(c-1) + 1
+    hi = cuts(c)
+    if (hi < lo) then
+      lo = 1
+      hi = 0
+    end if
+  end subroutine cut_block
+
+  pure subroutine cut_alloc(lo, hi, halo, g, clip, alo, ahi)
+    !! Allocation range of an owned range: owned +/- halo, clipped to [1, g]
+    !! when `clip`; an empty owned range allocates nothing (1, 0).
+    integer, intent(in)  :: lo, hi, halo, g
+    logical, intent(in)  :: clip
+    integer, intent(out) :: alo, ahi
+    if (hi < lo) then
+      alo = 1
+      ahi = 0
+      return
+    end if
+    alo = lo - halo
+    ahi = hi + halo
+    if (clip) then
+      alo = max(1, alo)
+      ahi = min(g, ahi)
+    end if
+  end subroutine cut_alloc
+
+  pure subroutine cut_xrange(cuts, xlo, xhi)
+    !! The owned-by-someone range of an axis: [cuts(0)+1, cuts(p)].  Cells
+    !! outside it are never exchanged.
+    integer, intent(in)  :: cuts(0:)
+    integer, intent(out) :: xlo, xhi
+    xlo = cuts(0) + 1
+    xhi = cuts(ubound(cuts, 1))
+  end subroutine cut_xrange
+
+  subroutine cut_validate(gdims, pdims, halo, periodic, cuts1, cuts2, cuts3, stat, errmsg)
+    !! Creation-time validation of explicit cut lists.  Per axis: size p+1,
+    !! 0 <= cuts(0), cuts(p) <= gdims, non-decreasing; explicit cuts are
+    !! non-periodic; and on a SPLIT axis the symmetric-rectangle condition:
+    !! an empty block or a block narrower than halo(a) is legal only as the
+    !! first or the last block (see cut_face: block c+1's receive floor
+    !! max(alo_x, hi_c-w+1) equals block c's send floor max(lo_c, hi_c-w+1)
+    !! for every w <= halo iff width_c >= halo or c is the first block; the
+    !! mirror argument bounds the last block).
+    integer,      intent(in)            :: gdims(3), pdims(3), halo(3)
+    logical,      intent(in)            :: periodic(3)
+    integer,      intent(in)            :: cuts1(0:), cuts2(0:), cuts3(0:)
+    integer,      intent(out), optional :: stat
+    character(*), intent(out), optional :: errmsg
+    integer :: a
+    do a = 1, 3
+      select case (a)
+      case (1); call one_axis(cuts1)
+      case (2); call one_axis(cuts2)
+      case (3); call one_axis(cuts3)
+      end select
+      if (present(stat)) then
+        if (stat /= 0) return
+      end if
+    end do
+    call halo_ok(stat, errmsg)
+  contains
+    subroutine one_axis(c)
+      integer, intent(in) :: c(0:)
+      integer :: p, k, lo, hi, first, last, width
+      p = pdims(a)
+      if (periodic(a)) then
+        call halo_fail(EDC_HALO_EINVAL, 'decomp_create', &
+             'explicit cuts are non-periodic (axis '//itoa(a)//')', stat, errmsg)
+        return
+      end if
+      if (ubound(c, 1) /= p) then
+        call halo_fail(EDC_HALO_ECUTS, 'decomp_create', &
+             'cuts'//itoa(a)//' must be dimensioned (0:pdims('//itoa(a)//')) = (0:'// &
+             itoa(p)//'); got an upper bound of '//itoa(ubound(c, 1)), stat, errmsg)
+        return
+      end if
+      if (c(0) < 0 .or. c(p) > gdims(a)) then
+        call halo_fail(EDC_HALO_ECUTS, 'decomp_create', &
+             'cuts'//itoa(a)//' must satisfy 0 <= cuts(0) and cuts(p) <= gdims = '// &
+             itoa(gdims(a))//' (got '//itoa(c(0))//' and '//itoa(c(p))//')', stat, errmsg)
+        return
+      end if
+      do k = 1, p
+        if (c(k) < c(k-1)) then
+          call halo_fail(EDC_HALO_ECUTS, 'decomp_create', &
+               'cuts'//itoa(a)//' is not non-decreasing at block '//itoa(k)//': '// &
+               itoa(c(k-1))//' -> '//itoa(c(k)), stat, errmsg)
+          return
+        end if
+      end do
+      if (p == 1) then
+        call halo_ok(stat, errmsg)
+        return
+      end if
+      first = 0
+      last  = 0
+      do k = 1, p
+        call cut_block(c, k, lo, hi)
+        if (hi >= lo) then
+          if (first == 0) first = k
+          last = k
+        end if
+      end do
+      do k = first + 1, last - 1
+        call cut_block(c, k, lo, hi)
+        width = hi - lo + 1
+        if (width < 1) then
+          call halo_fail(EDC_HALO_ECUTS, 'decomp_create', &
+               'cuts'//itoa(a)//': block '//itoa(k)//' is EMPTY between non-empty blocks '// &
+               '(an empty block is legal only at the low or high end of the axis)', stat, errmsg)
+          return
+        end if
+        if (width < halo(a)) then
+          call halo_fail(EDC_HALO_EWIDTH, 'decomp_create', &
+               'cuts'//itoa(a)//': interior block '//itoa(k)//' is '//itoa(width)// &
+               ' wide, below halo('//itoa(a)//') = '//itoa(halo(a))// &
+               ' (only the first or last block of an axis may be narrower than the halo: '// &
+               'the receive and send rectangles of its two pairs would otherwise disagree)', &
+               stat, errmsg)
+          return
+        end if
+      end do
+      call halo_ok(stat, errmsg)
+    end subroutine one_axis
+  end subroutine cut_validate
+
+  pure function cut_crc(cuts1, cuts2, cuts3, clip) result(crc)
+    !! FNV-1a (32-bit, masked to 31 bits so it is a positive default integer
+    !! exactly representable in a real64 agreement slot) over the three cut
+    !! lists and the clip flag: what the ranks of an MPI-mode decomp_create
+    !! agree on instead of the lists themselves.
+    integer, intent(in) :: cuts1(0:), cuts2(0:), cuts3(0:)
+    logical, intent(in) :: clip
+    integer :: crc
+    integer(int64) :: h
+    integer :: k
+    h = 2166136261_int64
+    call crc_mix(h, int(size(cuts1), int64))
+    do k = 0, ubound(cuts1, 1)
+      call crc_mix(h, int(cuts1(k), int64))
+    end do
+    call crc_mix(h, int(size(cuts2), int64))
+    do k = 0, ubound(cuts2, 1)
+      call crc_mix(h, int(cuts2(k), int64))
+    end do
+    call crc_mix(h, int(size(cuts3), int64))
+    do k = 0, ubound(cuts3, 1)
+      call crc_mix(h, int(cuts3(k), int64))
+    end do
+    call crc_mix(h, merge(1_int64, 0_int64, clip))
+    crc = int(iand(h, 2147483647_int64))
+  end function cut_crc
+
+  pure subroutine crc_mix(h, v)
+    !! One FNV-1a step over the four low bytes of v.
+    integer(int64), intent(inout) :: h
+    integer(int64), intent(in)    :: v
+    integer :: b
+    integer(int64) :: x
+    x = v
+    do b = 1, 4
+      h = ieor(h, iand(x, 255_int64))
+      h = iand(h * 16777619_int64, 4294967295_int64)
+      x = ishft(x, -8)
+    end do
+  end subroutine crc_mix
+
+  pure subroutine cut_rank_geometry(gdims, pdims, halo, clip, cuts1, cuts2, cuts3, rank, &
+                                    coords, lo, hi, alo, ahi, xlo, xhi)
+    !! One rank's geometry from the shared description: coordinates, owned
+    !! range, allocation range and the owned-by-someone range, per axis.
+    !! A pure function of its arguments, so any rank can build any other
+    !! rank's geometry (which is how both ends of a pair agree).
+    integer, intent(in)  :: gdims(3), pdims(3), halo(3), rank
+    logical, intent(in)  :: clip
+    integer, intent(in)  :: cuts1(0:), cuts2(0:), cuts3(0:)
+    integer, intent(out) :: coords(3), lo(3), hi(3), alo(3), ahi(3), xlo(3), xhi(3)
+    integer :: a
+    coords = coords_from_rank(pdims, rank)
+    do a = 1, 3
+      select case (a)
+      case (1)
+        call cut_block(cuts1, coords(1), lo(1), hi(1))
+        call cut_xrange(cuts1, xlo(1), xhi(1))
+      case (2)
+        call cut_block(cuts2, coords(2), lo(2), hi(2))
+        call cut_xrange(cuts2, xlo(2), xhi(2))
+      case (3)
+        call cut_block(cuts3, coords(3), lo(3), hi(3))
+        call cut_xrange(cuts3, xlo(3), xhi(3))
+      end select
+      call cut_alloc(lo(a), hi(a), halo(a), gdims(a), clip, alo(a), ahi(a))
+    end do
+  end subroutine cut_rank_geometry
+
+  pure subroutine cut_face(lo, hi, alo, ahi, xlo, xhi, ext, split, a, dir, width, send, &
+                           plo, phi, rlo, rhi, live, uorg)
+    !! The GLOBAL rectangle of one face of a rank: exchanged axis `a`, side
+    !! `dir` (1 = low, 2 = high), `send` = the source rectangle (my owned
+    !! cells the peer needs) or the destination rectangle (my ghost cells);
+    !! (plo, phi) = the PEER's owned range on axis a (hi < lo = empty).
+    !! `live` = .false. means NOTHING is posted (the symmetric zero-skip: both
+    !! ends compute it from the same shared description) and rlo/rhi = (1, 0).
+    !!   lo/hi   my owned range per axis          alo/ahi  my allocation
+    !!   xlo/xhi the owned-by-someone range       ext      the ARRAY's local extent
+    !!                                                     per axis (an unsplit axis
+    !!                                                     may be narrower than the
+    !!                                                     allocation: capacity)
+    !!   split   pdims(b) > 1
+    !!   uorg    (optional) the GLOBAL index of the array's local element 1 per axis
+    !!           (default alo): a field allocated over a different box than the
+    !!           decomposition's allocation (update_halos origin=)
+    !! Exchanged axis: send-low [lo, min(lo+w-1, hi)], send-high [max(hi-w+1, lo), hi],
+    !! recv-low [max(alo_x, lo-w), lo-1], recv-high [hi+1, min(ahi_x, hi+w)] with
+    !! alo_x = max(alo, xlo), ahi_x = min(ahi, xhi) (the unowned ring is never
+    !! exchanged).  Transverse axes (the generalised corner rule): an axis
+    !! BEFORE a uses the full exchangeable allocated range [alo_x, ahi_x] -- it
+    !! relays what the earlier pass delivered, which is what completes edges
+    !! and corners without diagonal messages; an axis AFTER a uses the owned
+    !! range [lo, hi]; an unsplit axis uses the array's local extent clipped
+    !! to the owned-by-someone range (an unowned ring on an unsplit axis is
+    !! never exchanged either).  Peers
+    !! of an exchange share the coordinates of every other axis, so both
+    !! ends compute identical transverse ranges.
+    integer, intent(in)  :: lo(3), hi(3), alo(3), ahi(3), xlo(3), xhi(3), ext(3)
+    logical, intent(in)  :: split(3)
+    integer, intent(in)  :: a, dir, width, plo, phi
+    logical, intent(in)  :: send
+    integer, intent(out) :: rlo(3), rhi(3)
+    logical, intent(out) :: live
+    integer, intent(in), optional :: uorg(3)
+    integer :: b, alo_x, ahi_x, org(3)
+    rlo = 1
+    rhi = 0
+    live = .false.
+    org = alo
+    if (present(uorg)) org = uorg
+    if (hi(a) < lo(a)) return          ! I own nothing on this axis
+    if (phi < plo) return              ! the peer owns nothing on this axis
+    if (width < 1) return
+    alo_x = max(alo(a), xlo(a))
+    ahi_x = min(ahi(a), xhi(a))
+    if (send) then
+      if (dir == 1) then
+        rlo(a) = lo(a)
+        rhi(a) = min(lo(a) + width - 1, hi(a))
+      else
+        rlo(a) = max(hi(a) - width + 1, lo(a))
+        rhi(a) = hi(a)
+      end if
+    else
+      if (dir == 1) then
+        rlo(a) = max(alo_x, lo(a) - width)
+        rhi(a) = lo(a) - 1
+      else
+        rlo(a) = hi(a) + 1
+        rhi(a) = min(ahi_x, hi(a) + width)
+      end if
+    end if
+    if (rhi(a) < rlo(a)) then
+      rlo = 1
+      rhi = 0
+      return
+    end if
+    do b = 1, 3
+      if (b == a) cycle
+      if (.not. split(b)) then
+        ! the array's global range on this axis (capacity semantics), never the unowned ring
+        rlo(b) = max(org(b), xlo(b))
+        rhi(b) = min(org(b) + ext(b) - 1, xhi(b))
+      else if (b < a) then
+        rlo(b) = max(alo(b), xlo(b))
+        rhi(b) = min(ahi(b), xhi(b))
+      else
+        rlo(b) = lo(b)
+        rhi(b) = hi(b)
+      end if
+      if (rhi(b) < rlo(b)) then
+        rlo = 1
+        rhi = 0
+        return
+      end if
+    end do
+    live = .true.
+  end subroutine cut_face
+
+  function itoa(i) result(s)
+    integer, intent(in) :: i
+    character(:), allocatable :: s
+    character(range(i)+2) :: buf
+    write(buf, '(i0)') i
+    s = trim(buf)
+  end function itoa
+
+end module edc_halo_grid

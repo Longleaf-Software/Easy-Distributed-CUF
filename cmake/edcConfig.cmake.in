@@ -1,0 +1,128 @@
+# edcConfig.cmake — easy-distributed-cuf package configuration.
+# NOT relocatable: the exported interface and the facts below record the
+# absolute roots (HPC SDK, MPI provider, cuDecomp, NVSHMEM) the archives
+# were built against. Targets: edc::edc, edc::mpi (COMPONENT mpi),
+# edc::pencil (COMPONENT pencil), edc::mpi_provider.
+@PACKAGE_INIT@
+
+# ---- recorded facts (package-prefixed; never plain EDC_* — those are the
+# library's own configure knobs and would shadow a consumer's cache).
+set(edc_VERSION "@EDC_VERSION_STRING@")
+set(edc_GPU_ARCHS "@EDC_GPU_ARCHS@")
+set(edc_GPU_OPTS "@EDC_GPU_OPTS@")     # extra -gpu= sub-options the archives were built with (1.1)
+set(edc_DEBUG @EDC_DEBUG@)
+set(edc_BUILD_TYPE "@EDC_BUILD_TYPE_TOKEN@")
+set(edc_GIT_DESCRIBE "@EDC_GIT_DESCRIBE@")
+set(edc_NVFORTRAN "@CMAKE_Fortran_COMPILER@")
+set(edc_NVFORTRAN_VERSION "@CMAKE_Fortran_COMPILER_VERSION@")
+set(edc_NVHPC_ROOT "@NVHPC_ROOT@")
+set(edc_NVML_STUB_DIR "@EDC_NVML_STUB_DIR@")
+set(edc_HAVE_MPI @EDC_MPI_ENABLED@)
+set(edc_MPI_PROVIDER "@EDC_OMPI_DIR_REAL@")
+set(edc_MPI_PROVIDER_MODE "@EDC_MPI_PROVIDER_MODE@")
+set(edc_MPI_FORTRAN_COMPILER "@EDC_MPI_FORTRAN_COMPILER@")
+set(edc_MPI_LIBMPI "@EDC_MPI_LIBMPI@")
+set(edc_MPIRUN "@EDC_MPIRUN@")
+set(edc_HAVE_PENCIL @EDC_WITH_CUDECOMP@)
+set(edc_CUDECOMP_ROOT "@EDC_CUDECOMP_ROOT_REAL@")
+set(edc_NVSHMEM_ROOT "@EDC_NVSHMEM_ROOT_REAL@")
+set(edc_LINK_FLAGS "@EDC_CUDA_FLAGS_STR@")
+set(edc_MODULE_NAMES "@EDC_MODULE_NAMES@")
+set(edc_MODULE_DIR "${PACKAGE_PREFIX_DIR}/@EDC_INSTALL_MODULE_DIR@")
+
+# ---- toolchain checks
+if(NOT CMAKE_Fortran_COMPILER_LOADED)
+  message(FATAL_ERROR "edc: enable Fortran before find_package(edc) — project(... LANGUAGES Fortran) or enable_language(Fortran); the imported targets carry Fortran-only usage requirements.")
+endif()
+if(NOT CMAKE_Fortran_COMPILER_ID MATCHES "NVHPC|PGI")
+  message(FATAL_ERROR "edc: requires nvfortran (found ${CMAKE_Fortran_COMPILER_ID}); configure with -DCMAKE_Fortran_COMPILER=nvfortran (HPC SDK compilers/bin on PATH). The package was built with nvfortran ${edc_NVFORTRAN_VERSION} (${edc_NVFORTRAN}).")
+endif()
+string(REGEX MATCH "^[0-9]+" _edc_rec_major "${edc_NVFORTRAN_VERSION}")
+string(REGEX MATCH "^[0-9]+" _edc_cur_major "${CMAKE_Fortran_COMPILER_VERSION}")
+if(NOT _edc_rec_major STREQUAL _edc_cur_major)
+  if(EDC_ALLOW_COMPILER_MISMATCH)
+    message(WARNING "edc: nvfortran ${CMAKE_Fortran_COMPILER_VERSION} vs recorded ${edc_NVFORTRAN_VERSION} (major differs; EDC_ALLOW_COMPILER_MISMATCH=ON).")
+  else()
+    message(FATAL_ERROR "edc: nvfortran ${CMAKE_Fortran_COMPILER_VERSION} but the package was built with ${edc_NVFORTRAN_VERSION} (major version differs; .mod files are compiler-bound). Rebuild edc with this compiler, or set -DEDC_ALLOW_COMPILER_MISMATCH=ON to try anyway.")
+  endif()
+elseif(NOT CMAKE_Fortran_COMPILER_VERSION VERSION_EQUAL edc_NVFORTRAN_VERSION)
+  message(WARNING "edc: nvfortran ${CMAKE_Fortran_COMPILER_VERSION} vs recorded ${edc_NVFORTRAN_VERSION} (minor differs) — the module-format check below is the oracle.")
+endif()
+
+# ---- recorded roots must still exist (non-relocatable, SDK moves break it)
+foreach(_r edc_NVHPC_ROOT edc_NVML_STUB_DIR)
+  if(NOT EXISTS "${${_r}}")
+    message(FATAL_ERROR "edc: recorded ${_r}=${${_r}} does not exist — the HPC SDK the package was built against moved; rebuild edc.")
+  endif()
+endforeach()
+if(edc_HAVE_MPI AND NOT EXISTS "${edc_MPI_PROVIDER}")
+  message(FATAL_ERROR "edc: recorded MPI provider ${edc_MPI_PROVIDER} does not exist — rebuild edc against the MPI you have.")
+endif()
+if(edc_HAVE_PENCIL AND NOT EXISTS "${edc_CUDECOMP_ROOT}/lib/libcudecomp.so")
+  message(FATAL_ERROR "edc: recorded cuDecomp root ${edc_CUDECOMP_ROOT} has no lib/libcudecomp.so — rebuild edc (or cuDecomp) first.")
+endif()
+if(edc_NVSHMEM_ROOT AND NOT EXISTS "${edc_NVSHMEM_ROOT}")
+  message(FATAL_ERROR "edc: recorded NVSHMEM root ${edc_NVSHMEM_ROOT} does not exist.")
+endif()
+
+# ---- components (mpi, pencil): not built -> not found with a reason
+foreach(_c ${edc_FIND_COMPONENTS})
+  if(_c STREQUAL "mpi" AND NOT edc_HAVE_MPI)
+    set(edc_FOUND FALSE)
+    set(edc_NOT_FOUND_MESSAGE "edc: component 'mpi' requested but this package was built with EDC_WITH_MPI=OFF")
+    return()
+  elseif(_c STREQUAL "pencil" AND NOT edc_HAVE_PENCIL)
+    set(edc_FOUND FALSE)
+    set(edc_NOT_FOUND_MESSAGE "edc: component 'pencil' requested but this package was built without the cuDecomp backend (EDC_WITH_CUDECOMP=OFF)")
+    return()
+  elseif(NOT _c MATCHES "^(mpi|pencil)$")
+    set(edc_FOUND FALSE)
+    set(edc_NOT_FOUND_MESSAGE "edc: unknown component '${_c}' (known: mpi, pencil)")
+    return()
+  endif()
+endforeach()
+
+# ---- MPI provider: under findmpi mode the exported interface
+# names MPI::MPI_Fortran only, so re-resolve it here SEEDED from the
+# recorded provider unless the consumer chose its own; then verify it is
+# the same libmpi (ompi4/ompi5 share a SONAME — a realpath compare is the
+# only honest check). Glob mode carries the absolute set in the target.
+if(edc_HAVE_MPI AND edc_MPI_PROVIDER_MODE STREQUAL "findmpi")
+  include(CMakeFindDependencyMacro)
+  if(NOT DEFINED MPI_HOME AND NOT DEFINED MPI_Fortran_COMPILER AND NOT DEFINED ENV{MPI_HOME})
+    set(MPI_HOME "${edc_MPI_PROVIDER}")
+    set(MPI_Fortran_COMPILER "${edc_MPI_FORTRAN_COMPILER}" CACHE FILEPATH "MPI Fortran wrapper (seeded by edcConfig from the recorded provider)")
+  endif()
+  find_dependency(MPI COMPONENTS Fortran)
+  if(NOT MPI_Fortran_HAVE_F08_MODULE)
+    message(FATAL_ERROR "edc: the MPI found for the consumer has no mpi_f08 module for nvfortran (need the recorded provider ${edc_MPI_PROVIDER}); pass -DMPI_HOME=${edc_MPI_PROVIDER}.")
+  endif()
+  get_filename_component(_edc_found_libmpi "${MPI_mpi_LIBRARY}" REALPATH)
+  if(NOT _edc_found_libmpi STREQUAL edc_MPI_LIBMPI)
+    if(EDC_ALLOW_MPI_MISMATCH)
+      message(WARNING "edc: consumer MPI ${_edc_found_libmpi} != recorded ${edc_MPI_LIBMPI} (EDC_ALLOW_MPI_MISMATCH=ON).")
+    else()
+      message(FATAL_ERROR "edc: the consumer's MPI (${_edc_found_libmpi}) is not the provider edc_mpi.a was built with (${edc_MPI_LIBMPI}); mpi_f08.mod and libmpi must match. Pass -DMPI_HOME=${edc_MPI_PROVIDER} (or -DEDC_ALLOW_MPI_MISMATCH=ON to override).")
+    endif()
+  endif()
+endif()
+
+include("${CMAKE_CURRENT_LIST_DIR}/edcTargets.cmake")
+
+# ---- module-format oracle: the .mod files must load with THIS nvfortran
+include(CheckFortranSourceCompiles)
+set(_edc_saved_req_flags "${CMAKE_REQUIRED_FLAGS}")
+set(CMAKE_REQUIRED_FLAGS "${edc_LINK_FLAGS} -I${edc_MODULE_DIR}")
+check_fortran_source_compiles("program edc_mod_check
+  use edc
+  implicit none
+end program edc_mod_check" EDC_MOD_FORMAT_OK SRC_EXT F90)
+set(CMAKE_REQUIRED_FLAGS "${_edc_saved_req_flags}")
+if(NOT EDC_MOD_FORMAT_OK)
+  message(FATAL_ERROR "edc: the installed edc.mod (${edc_MODULE_DIR}) cannot be used by nvfortran ${CMAKE_Fortran_COMPILER_VERSION} (built with ${edc_NVFORTRAN_VERSION}) — module format mismatch; rebuild edc with this nvfortran.")
+endif()
+
+if(NOT edc_FIND_QUIETLY)
+  message(STATUS "edc ${edc_VERSION}: nvfortran ${edc_NVFORTRAN_VERSION}, archs ${edc_GPU_ARCHS} (consumer Fortran units compile with this list appended; adding your own -gpu= is fine, overriding is unsupported in 1.0), MPI ${edc_MPI_PROVIDER_MODE} ${edc_MPI_PROVIDER}, pencil=${edc_HAVE_PENCIL}")
+endif()
+set(edc_FOUND TRUE)

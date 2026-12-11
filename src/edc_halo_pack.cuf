@@ -1,0 +1,278 @@
+module edc_halo_pack
+  !! The halo copy engine: ONE generic batched 3D strided-copy kernel
+  !! per datatype covering pack, unpack, and periodic self-copy — the axis
+  !! differences are expressed entirely in the strides/extents/offsets fed
+  !! to it (design notes §1, re-derived from cuDecomp's
+  !! cudecomp_batched_d2d_memcpy_3d_k). Internal to the halo layer; not
+  !! re-exported by the umbrella.
+  !!
+  !! Conventions: offsets are 0-based ELEMENT offsets into flat arrays,
+  !! strides in elements, unit column stride on both sides (the face's
+  !! fastest extent is a contiguous run in src and dst). Launch shape per
+  !! design notes §1.4: 128 threads/block, grid split per face, 4x grid
+  !! shrink once a face is big enough to saturate the device (grid-stride
+  !! loop then gives each thread ~4 elements of ILP).
+  use, intrinsic :: iso_fortran_env, only: real32, real64, int32, int64
+  use cudafor
+  use edc_kinds
+  use edc_halo_grid, only: halo_ok
+  implicit none
+  private
+
+  public :: halo_copy1, halo_copy2, halo_add1, halo_fill1
+  public :: halo_copy1g, halo_add1g
+  public :: HALO_COPY_NTHREADS
+
+#ifdef EDC_HALO_COPY_NTHREADS
+  integer, parameter :: HALO_COPY_NTHREADS = EDC_HALO_COPY_NTHREADS !! proven block size (§1.4); build knob for the block-size sweep (-DEDC_HALO_COPY_NTHREADS)
+#else
+  integer, parameter :: HALO_COPY_NTHREADS = 128 !! proven block size (§1.4); build knob for the block-size sweep
+#endif
+
+  interface halo_copy1
+    !! One strided 3D copy (single face / degenerate batch).
+    module procedure halo_copy1_r8, halo_copy1_r4
+    module procedure halo_copy1_c8, halo_copy1_c4
+    module procedure halo_copy1_i4, halo_copy1_i8
+  end interface halo_copy1
+
+  interface halo_copy2
+    !! Both faces of an axis in one batched launch.
+    module procedure halo_copy2_r8, halo_copy2_r4
+    module procedure halo_copy2_c8, halo_copy2_c4
+    module procedure halo_copy2_i4, halo_copy2_i8
+  end interface halo_copy2
+
+  interface halo_add1
+    !! One strided 3D accumulate, dst = dst + src (the reverse halo, 1.1).
+    module procedure halo_add1_r8, halo_add1_r4
+    module procedure halo_add1_c8, halo_add1_c4
+    module procedure halo_add1_i4, halo_add1_i8
+  end interface halo_add1
+
+  interface halo_copy1g
+    !! halo_copy1 behind a device guard (the unpack of a device-verdict exchange).
+    module procedure halo_copy1g_r8, halo_copy1g_r4
+    module procedure halo_copy1g_c8, halo_copy1g_c4
+    module procedure halo_copy1g_i4, halo_copy1g_i8
+  end interface halo_copy1g
+
+  interface halo_add1g
+    !! halo_add1 behind a device guard (the reverse unpack of a device-verdict exchange).
+    module procedure halo_add1g_r8, halo_add1g_r4
+    module procedure halo_add1g_c8, halo_add1g_c4
+    module procedure halo_add1g_i4, halo_add1g_i8
+  end interface halo_add1g
+
+  interface halo_fill1
+    !! One strided 3D zero-fill (ghost reset after a reverse halo, 1.1).
+    module procedure halo_fill1_r8, halo_fill1_r4
+    module procedure halo_fill1_c8, halo_fill1_c4
+    module procedure halo_fill1_i4, halo_fill1_i8
+  end interface halo_fill1
+
+contains
+
+  pure function copy_blocks(npen, ncopies, num_sms) result(bpc)
+    !! Blocks per copy: ceil(npen/128), shrunk 4x when even the shrunk
+    !! grid keeps >= 16 blocks/SM in flight (cuDecomp's unroll heuristic —
+    !! big faces get ILP, small faces keep full parallelism).
+    integer(int64), intent(in) :: npen
+    integer,        intent(in) :: ncopies, num_sms
+    integer :: bpc
+    integer(int64) :: b
+    b = (npen + HALO_COPY_NTHREADS - 1) / HALO_COPY_NTHREADS
+    if (ncopies * ((b + 3) / 4) >= 16_int64 * num_sms) b = (b + 3) / 4
+    bpc = int(b)
+  end function copy_blocks
+
+! ====================== real64 ======================
+#define EDC_T real(real64)
+#define EDC_ZERO 0.0_real64
+#define EDC_K_COPY1 copy1_kernel_r8
+#define EDC_K_COPY2 copy2_kernel_r8
+#define EDC_L_COPY1 halo_copy1_r8
+#define EDC_L_COPY2 halo_copy2_r8
+#define EDC_K_ADD1 add1_kernel_r8
+#define EDC_L_ADD1 halo_add1_r8
+#define EDC_K_FILL1 fill1_kernel_r8
+#define EDC_L_FILL1 halo_fill1_r8
+#define EDC_K_COPY1G copy1g_kernel_r8
+#define EDC_L_COPY1G halo_copy1g_r8
+#define EDC_K_ADD1G add1g_kernel_r8
+#define EDC_L_ADD1G halo_add1g_r8
+#include "edc_halo_pack_cores.inc"
+#undef EDC_T
+#undef EDC_ZERO
+#undef EDC_K_COPY1
+#undef EDC_K_COPY2
+#undef EDC_L_COPY1
+#undef EDC_L_COPY2
+#undef EDC_K_ADD1
+#undef EDC_L_ADD1
+#undef EDC_K_FILL1
+#undef EDC_L_FILL1
+#undef EDC_K_COPY1G
+#undef EDC_L_COPY1G
+#undef EDC_K_ADD1G
+#undef EDC_L_ADD1G
+
+! ====================== real32 ======================
+#define EDC_T real(real32)
+#define EDC_ZERO 0.0_real32
+#define EDC_K_COPY1 copy1_kernel_r4
+#define EDC_K_COPY2 copy2_kernel_r4
+#define EDC_L_COPY1 halo_copy1_r4
+#define EDC_L_COPY2 halo_copy2_r4
+#define EDC_K_ADD1 add1_kernel_r4
+#define EDC_L_ADD1 halo_add1_r4
+#define EDC_K_FILL1 fill1_kernel_r4
+#define EDC_L_FILL1 halo_fill1_r4
+#define EDC_K_COPY1G copy1g_kernel_r4
+#define EDC_L_COPY1G halo_copy1g_r4
+#define EDC_K_ADD1G add1g_kernel_r4
+#define EDC_L_ADD1G halo_add1g_r4
+#include "edc_halo_pack_cores.inc"
+#undef EDC_T
+#undef EDC_ZERO
+#undef EDC_K_COPY1
+#undef EDC_K_COPY2
+#undef EDC_L_COPY1
+#undef EDC_L_COPY2
+#undef EDC_K_ADD1
+#undef EDC_L_ADD1
+#undef EDC_K_FILL1
+#undef EDC_L_FILL1
+#undef EDC_K_COPY1G
+#undef EDC_L_COPY1G
+#undef EDC_K_ADD1G
+#undef EDC_L_ADD1G
+
+! ====================== complex(real64) (c8) ======================
+! Same batched strided copy — the kernel body is pure element assignment,
+! so complex re-instantiates with no change.
+#define EDC_T complex(real64)
+#define EDC_ZERO (0.0_real64, 0.0_real64)
+#define EDC_K_COPY1 copy1_kernel_c8
+#define EDC_K_COPY2 copy2_kernel_c8
+#define EDC_L_COPY1 halo_copy1_c8
+#define EDC_L_COPY2 halo_copy2_c8
+#define EDC_K_ADD1 add1_kernel_c8
+#define EDC_L_ADD1 halo_add1_c8
+#define EDC_K_FILL1 fill1_kernel_c8
+#define EDC_L_FILL1 halo_fill1_c8
+#define EDC_K_COPY1G copy1g_kernel_c8
+#define EDC_L_COPY1G halo_copy1g_c8
+#define EDC_K_ADD1G add1g_kernel_c8
+#define EDC_L_ADD1G halo_add1g_c8
+#include "edc_halo_pack_cores.inc"
+#undef EDC_T
+#undef EDC_ZERO
+#undef EDC_K_COPY1
+#undef EDC_K_COPY2
+#undef EDC_L_COPY1
+#undef EDC_L_COPY2
+#undef EDC_K_ADD1
+#undef EDC_L_ADD1
+#undef EDC_K_FILL1
+#undef EDC_L_FILL1
+#undef EDC_K_COPY1G
+#undef EDC_L_COPY1G
+#undef EDC_K_ADD1G
+#undef EDC_L_ADD1G
+
+! ====================== complex(real32) (c4) ======================
+#define EDC_T complex(real32)
+#define EDC_ZERO (0.0_real32, 0.0_real32)
+#define EDC_K_COPY1 copy1_kernel_c4
+#define EDC_K_COPY2 copy2_kernel_c4
+#define EDC_L_COPY1 halo_copy1_c4
+#define EDC_L_COPY2 halo_copy2_c4
+#define EDC_K_ADD1 add1_kernel_c4
+#define EDC_L_ADD1 halo_add1_c4
+#define EDC_K_FILL1 fill1_kernel_c4
+#define EDC_L_FILL1 halo_fill1_c4
+#define EDC_K_COPY1G copy1g_kernel_c4
+#define EDC_L_COPY1G halo_copy1g_c4
+#define EDC_K_ADD1G add1g_kernel_c4
+#define EDC_L_ADD1G halo_add1g_c4
+#include "edc_halo_pack_cores.inc"
+#undef EDC_T
+#undef EDC_ZERO
+#undef EDC_K_COPY1
+#undef EDC_K_COPY2
+#undef EDC_L_COPY1
+#undef EDC_L_COPY2
+#undef EDC_K_ADD1
+#undef EDC_L_ADD1
+#undef EDC_K_FILL1
+#undef EDC_L_FILL1
+#undef EDC_K_COPY1G
+#undef EDC_L_COPY1G
+#undef EDC_K_ADD1G
+#undef EDC_L_ADD1G
+
+! ====================== integer(int32) (i4) ======================
+! Integer kinds (1.1): the same engine; integer halos are exact by construction.
+#define EDC_T integer(int32)
+#define EDC_ZERO 0_int32
+#define EDC_K_COPY1 copy1_kernel_i4
+#define EDC_K_COPY2 copy2_kernel_i4
+#define EDC_L_COPY1 halo_copy1_i4
+#define EDC_L_COPY2 halo_copy2_i4
+#define EDC_K_ADD1 add1_kernel_i4
+#define EDC_L_ADD1 halo_add1_i4
+#define EDC_K_FILL1 fill1_kernel_i4
+#define EDC_L_FILL1 halo_fill1_i4
+#define EDC_K_COPY1G copy1g_kernel_i4
+#define EDC_L_COPY1G halo_copy1g_i4
+#define EDC_K_ADD1G add1g_kernel_i4
+#define EDC_L_ADD1G halo_add1g_i4
+#include "edc_halo_pack_cores.inc"
+#undef EDC_T
+#undef EDC_ZERO
+#undef EDC_K_COPY1
+#undef EDC_K_COPY2
+#undef EDC_L_COPY1
+#undef EDC_L_COPY2
+#undef EDC_K_ADD1
+#undef EDC_L_ADD1
+#undef EDC_K_FILL1
+#undef EDC_L_FILL1
+#undef EDC_K_COPY1G
+#undef EDC_L_COPY1G
+#undef EDC_K_ADD1G
+#undef EDC_L_ADD1G
+
+! ====================== integer(int64) (i8) ======================
+#define EDC_T integer(int64)
+#define EDC_ZERO 0_int64
+#define EDC_K_COPY1 copy1_kernel_i8
+#define EDC_K_COPY2 copy2_kernel_i8
+#define EDC_L_COPY1 halo_copy1_i8
+#define EDC_L_COPY2 halo_copy2_i8
+#define EDC_K_ADD1 add1_kernel_i8
+#define EDC_L_ADD1 halo_add1_i8
+#define EDC_K_FILL1 fill1_kernel_i8
+#define EDC_L_FILL1 halo_fill1_i8
+#define EDC_K_COPY1G copy1g_kernel_i8
+#define EDC_L_COPY1G halo_copy1g_i8
+#define EDC_K_ADD1G add1g_kernel_i8
+#define EDC_L_ADD1G halo_add1g_i8
+#include "edc_halo_pack_cores.inc"
+#undef EDC_T
+#undef EDC_ZERO
+#undef EDC_K_COPY1
+#undef EDC_K_COPY2
+#undef EDC_L_COPY1
+#undef EDC_L_COPY2
+#undef EDC_K_ADD1
+#undef EDC_L_ADD1
+#undef EDC_K_FILL1
+#undef EDC_L_FILL1
+#undef EDC_K_COPY1G
+#undef EDC_L_COPY1G
+#undef EDC_K_ADD1G
+#undef EDC_L_ADD1G
+
+end module edc_halo_pack

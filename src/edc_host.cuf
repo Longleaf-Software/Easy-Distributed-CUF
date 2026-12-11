@@ -1,0 +1,720 @@
+module edc_host
+  !! Host verdict and the pre-init policy.
+  !!
+  !! Three facts shape this module: NCCL reads NCCL_P2P_DISABLE and
+  !! NCCL_MIN_NCHANNELS once, at the process's first NCCL initialization;
+  !! a peer-to-peer hang inside NCCL cannot be recovered from the process
+  !! that suffers it; silent P2P corruption is only visible to an
+  !! every-element round-trip. So the hazard probe runs in a CHILD
+  !! process (`edc_probe`, self-terminating through alarm()) BEFORE the
+  !! parent's first NCCL call, its verdict is cached per host signature,
+  !! and the parent sets the NCCL environment from that verdict — the only
+  !! moment NCCL honours it. Every communicator create path calls
+  !! apply_host_policy() once per process; the MPI path broadcasts the
+  !! node-local rank 0 verdict so all local ranks agree.
+  !!
+  !! Verdicts: HOST_VERDICT_OK (P2P sound), HOST_VERDICT_CORRUPT (fp64
+  !! mismatch over P2P), HOST_VERDICT_HANG (probe did not return),
+  !! HOST_VERDICT_UNKNOWN (probe skipped, unavailable or infrastructure
+  !! failure — nothing cached). CORRUPT and HANG apply NCCL_P2P_DISABLE=1
+  !! to this process (SHM transport) with one note line.
+  !!
+  !! Cache file: ~/.cache/edc/host_<signature>.nml (or EDC_HOST_CACHE),
+  !! one &edc_host_verdict namelist, written atomically. The signature
+  !! covers GPU model, compute capability, driver and NCCL versions, the
+  !! clique's PCI bus ids, the IOMMU vendor seen in sysfs and a hash of
+  !! the kernel command line, so a driver update, a re-seated card or a
+  !! changed kernel parameter re-probes; a BIOS-only change (ACS) does
+  !! not, which is why entries expire after HOST_TTL_DAYS and
+  !! `edc_doctor --reset` deletes them.
+  !!
+  !! Knobs: EDC_PROBE_MODE=child|inproc|off (default child),
+  !! EDC_PROBE_BIN=<path to edc_probe>, EDC_PROBE_TIMEOUT=<s> (default
+  !! 60), EDC_HOST_CACHE=<file>. EDC_SKIP_PROBE=1 skips the child probe
+  !! as well as the in-process probe; a cached verdict still applies.
+  use cudafor
+  use nccl, only: ncclResult, ncclSuccess, ncclGetVersion
+  use edc_kinds
+  use edc_env
+  use edc_version_info, only: EDC_VERSION_STRING, EDC_BUILD_BIN_DIR, EDC_INSTALL_BIN_DIR
+  implicit none
+  private
+
+  public :: host_verdict
+  public :: HOST_SCHEMA, HOST_TTL_DAYS, HOST_PROBE_TIMEOUT_DEFAULT_S
+  public :: HOST_VERDICT_UNKNOWN, HOST_VERDICT_OK, HOST_VERDICT_CORRUPT, HOST_VERDICT_HANG
+  public :: host_verdict_name
+  public :: host_signature, host_cache_path
+  public :: host_verdict_read, host_verdict_write, host_verdict_delete
+  public :: host_probe_binary, host_run_child
+  public :: apply_host_policy, host_policy_adopt, host_policy_done, host_policy_reset
+  public :: host_policy_verdict, host_policy_source, host_invalidate
+  public :: host_verdict_encode, host_verdict_decode, HOST_ENC_INTS, HOST_ENC_REALS
+
+  integer, parameter :: HOST_SCHEMA = 1
+  integer, parameter :: HOST_TTL_DAYS = 30
+  integer, parameter :: HOST_PROBE_TIMEOUT_DEFAULT_S = 60
+
+  integer, parameter :: HOST_VERDICT_UNKNOWN = -1
+  integer, parameter :: HOST_VERDICT_OK      = 0
+  integer, parameter :: HOST_VERDICT_CORRUPT = 1
+  integer, parameter :: HOST_VERDICT_HANG    = 2
+
+  !> Exit-code contract of the edc_probe child (tools/edc_probe.cuf).
+  integer, parameter :: PROBE_EXIT_OK = 0, PROBE_EXIT_CORRUPT = 3, &
+                        PROBE_EXIT_INFRA = 4, PROBE_EXIT_SKIP = 77
+
+  integer, parameter :: HOST_ENC_INTS = 6, HOST_ENC_REALS = 3
+
+  type :: host_verdict
+    integer        :: verdict     = HOST_VERDICT_UNKNOWN
+    character(16)  :: reason      = 'unknown'   !! ok | corrupt | hang | infra | skip | unknown
+    character(16)  :: source      = 'none'      !! cache | child | inproc | off | adopted
+    integer        :: probe_exit  = -1          !! child exit status (-1 = no child ran)
+    logical        :: peercopy_ok = .false.     !! cudaMemcpyPeer every-element check (child)
+    real           :: ring4_gbs   = -1.0
+    real           :: ring64_gbs  = -1.0
+    real           :: busbw_gbs   = -1.0
+    character(200) :: signature   = ''
+    character(24)  :: created     = ''
+  end type host_verdict
+
+  ! Per-process policy state: applied once, then reused.
+  logical,            save :: policy_done = .false.
+  type(host_verdict), save :: policy_verdict
+
+contains
+
+  ! ------------------------------------------------------------ naming
+
+  pure function host_verdict_name(v) result(name)
+    integer, intent(in) :: v
+    character(:), allocatable :: name
+    select case (v)
+    case (HOST_VERDICT_OK);      name = 'P2P_OK'
+    case (HOST_VERDICT_CORRUPT); name = 'P2P_CORRUPT'
+    case (HOST_VERDICT_HANG);    name = 'P2P_HANG'
+    case default;                name = 'UNKNOWN'
+    end select
+  end function host_verdict_name
+
+  ! ------------------------------------------------------------ signature
+
+  function host_signature(devices) result(sig)
+    !! <gpu>-sm<cc>-drv<driver>-nccl<ver>-pci<bus ids>-iommu<vendor>-cmd<hash>
+    !! (filesystem-safe). Bus ids are sorted so [0,1] and [1,0] share one
+    !! entry.
+    integer, intent(in) :: devices(:)
+    character(:), allocatable :: sig
+    type(cudaDeviceProp) :: prop
+    type(ncclResult) :: rc
+    integer :: istat, ver, drv, i, j, n
+    character(64) :: nm
+    character(16), allocatable :: bus(:)
+    character(16) :: tmp
+    character(:), allocatable :: buslist, iommu, cmdhash
+    character(96) :: tail
+    n = size(devices)
+    nm = 'unknown-gpu'
+    prop%major = 0
+    prop%minor = 0
+    if (n >= 1) then
+      istat = cudaGetDeviceProperties(prop, devices(1))
+      if (istat == cudaSuccess) nm = prop%name
+    end if
+    do i = 1, len_trim(nm)
+      if (nm(i:i) == ' ' .or. nm(i:i) == '/' .or. nm(i:i) == ':') nm(i:i) = '-'
+    end do
+    ver = 0
+    rc = ncclGetVersion(ver)
+    drv = 0
+    istat = cudaDriverGetVersion(drv)
+    allocate(bus(max(n, 1)))
+    bus = ''
+    do i = 1, n
+      istat = cudaGetDeviceProperties(prop, devices(i))
+      if (istat == cudaSuccess) then
+        write(bus(i), '(z4.4,a,z2.2,a,z2.2)') prop%pciDomainID, '-', prop%pciBusID, '-', prop%pciDeviceID
+      else
+        write(bus(i), '(a,i0)') 'dev', devices(i)
+      end if
+    end do
+    do i = 2, n                       ! insertion sort (tiny n)
+      tmp = bus(i)
+      j = i - 1
+      do while (j >= 1)
+        if (bus(j) <= tmp) exit
+        bus(j+1) = bus(j)
+        j = j - 1
+      end do
+      bus(j+1) = tmp
+    end do
+    buslist = ''
+    do i = 1, n
+      if (i > 1) buslist = buslist//'_'
+      buslist = buslist//trim(bus(i))
+    end do
+    iommu = iommu_vendor()
+    cmdhash = cmdline_hash()
+    write(tail, '(a,i0,i0,a,i0,a,i0)') '-sm', prop%major, prop%minor, '-drv', drv, '-nccl', ver
+    sig = trim(nm)//trim(tail)//'-pci'//buslist//'-iommu'//iommu//'-cmd'//cmdhash
+  end function host_signature
+
+  function iommu_vendor() result(v)
+    !! 'amd' (ivhd*), 'intel' (dmar*), 'none' — from sysfs; the doctor
+    !! prints the same reading.
+    character(:), allocatable :: v
+    logical :: ex
+    inquire(file='/sys/class/iommu/ivhd0', exist=ex)
+    if (ex) then
+      v = 'amd'
+      return
+    end if
+    inquire(file='/sys/class/iommu/dmar0', exist=ex)
+    if (ex) then
+      v = 'intel'
+      return
+    end if
+    v = 'none'
+  end function iommu_vendor
+
+  function cmdline_hash() result(h)
+    !! FNV-1a (32-bit) of /proc/cmdline as 8 hex digits; '00000000' when
+    !! unreadable.
+    character(8) :: h
+    character(4096) :: line
+    integer :: u, ios, i
+    integer(8) :: acc
+    integer(8), parameter :: MASK32 = 4294967295_8
+    line = ''
+    open(newunit=u, file='/proc/cmdline', status='old', action='read', iostat=ios)
+    if (ios == 0) then
+      read(u, '(a)', iostat=ios) line
+      close(u)
+      if (ios /= 0) line = ''
+    end if
+    acc = 2166136261_8
+    do i = 1, len_trim(line)
+      acc = ieor(acc, int(ichar(line(i:i)), 8))
+      acc = iand(acc * 16777619_8, MASK32)
+    end do
+    write(h, '(z8.8)') acc
+  end function cmdline_hash
+
+  function host_cache_path(sig) result(path)
+    !! EDC_HOST_CACHE (a file path) else ~/.cache/edc/host_<sig>.nml.
+    character(*), intent(in) :: sig
+    character(:), allocatable :: path
+    if (env_is_set('EDC_HOST_CACHE')) then
+      path = env_value('EDC_HOST_CACHE')
+      if (len_trim(path) > 0) return
+    end if
+    path = env_value('HOME')//'/.cache/edc/host_'//trim(sig)//'.nml'
+  end function host_cache_path
+
+  ! ------------------------------------------------------------ cache I/O
+
+  function today_day() result(d)
+    !! Days since 1970-01-01 (civil calendar; date_and_time gives local
+    !! time, precision of a day is all the TTL needs).
+    integer :: d
+    integer :: v(8), y, m, dd, era, yoe, doy, doe
+    call date_and_time(values=v)
+    y = v(1); m = v(2); dd = v(3)
+    if (m <= 2) y = y - 1
+    era = y / 400
+    if (y < 0) era = (y - 399) / 400
+    yoe = y - era * 400
+    if (m > 2) then
+      doy = (153 * (m - 3) + 2) / 5 + dd - 1
+    else
+      doy = (153 * (m + 9) + 2) / 5 + dd - 1
+    end if
+    doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    d = era * 146097 + doe - 719468
+  end function today_day
+
+  subroutine host_verdict_read(path, sig, hv, found)
+    !! Read a cached verdict; found only when the schema and signature
+    !! match and the entry is younger than HOST_TTL_DAYS.
+    character(*),       intent(in)  :: path, sig
+    type(host_verdict), intent(out) :: hv
+    logical,            intent(out) :: found
+    integer :: u, ios
+    integer :: schema, created_day, verdict, probe_exit
+    character(160) :: library
+    character(200) :: signature
+    character(24)  :: created
+    character(16)  :: reason, source
+    logical :: peercopy_ok
+    real :: ring4_gbs, ring64_gbs, busbw_gbs
+    namelist /edc_host_verdict/ schema, library, signature, created, created_day, &
+                                verdict, reason, source, probe_exit, peercopy_ok, &
+                                ring4_gbs, ring64_gbs, busbw_gbs
+    found = .false.
+    open(newunit=u, file=path, status='old', action='read', iostat=ios)
+    if (ios /= 0) return
+    schema = -1; signature = ''; created = ''; created_day = -huge(0)
+    verdict = HOST_VERDICT_UNKNOWN; reason = ''; source = ''; probe_exit = -1
+    peercopy_ok = .false.; ring4_gbs = -1.0; ring64_gbs = -1.0; busbw_gbs = -1.0
+    library = ''
+    read(u, nml=edc_host_verdict, iostat=ios)
+    close(u)
+    if (ios /= 0) return
+    if (schema /= HOST_SCHEMA) return
+    if (trim(signature) /= trim(sig)) return
+    if (today_day() - created_day > HOST_TTL_DAYS) return
+    if (verdict < HOST_VERDICT_OK .or. verdict > HOST_VERDICT_HANG) return
+    hv%verdict     = verdict
+    hv%reason      = reason
+    hv%source      = 'cache'
+    hv%probe_exit  = probe_exit
+    hv%peercopy_ok = peercopy_ok
+    hv%ring4_gbs   = ring4_gbs
+    hv%ring64_gbs  = ring64_gbs
+    hv%busbw_gbs   = busbw_gbs
+    hv%signature   = signature
+    hv%created     = created
+    found = .true.
+  end subroutine host_verdict_read
+
+  subroutine host_verdict_write(path, hv, stat)
+    !! Write the verdict atomically (temp file + rename). stat /= 0 on I/O
+    !! failure; callers note and continue.
+    character(*),       intent(in)  :: path
+    type(host_verdict), intent(in)  :: hv
+    integer,            intent(out) :: stat
+    integer :: u, ios, slash, vals(8)
+    character(:), allocatable :: tmp
+    character(16) :: pidtxt
+    integer :: schema, created_day, verdict, probe_exit
+    character(160) :: library
+    character(200) :: signature
+    character(24)  :: created
+    character(16)  :: reason, source
+    logical :: peercopy_ok
+    real :: ring4_gbs, ring64_gbs, busbw_gbs
+    namelist /edc_host_verdict/ schema, library, signature, created, created_day, &
+                                verdict, reason, source, probe_exit, peercopy_ok, &
+                                ring4_gbs, ring64_gbs, busbw_gbs
+    stat = 0
+    slash = index(path, '/', back=.true.)
+    if (slash > 1) &
+      call execute_command_line('mkdir -p '//shell_squote(path(1:slash-1)), exitstat=ios)
+    write(pidtxt, '(i0)') c_getpid()
+    tmp = trim(path)//'.tmp'//trim(pidtxt)
+    open(newunit=u, file=tmp, status='replace', action='write', delim='quote', iostat=ios)
+    if (ios /= 0) then
+      stat = ios
+      return
+    end if
+    schema      = HOST_SCHEMA
+    library     = 'easy-distributed-cuf '//EDC_VERSION_STRING
+    signature   = hv%signature
+    call date_and_time(values=vals)
+    write(created, '(i4.4,a,i2.2,a,i2.2,a,i2.2,a,i2.2,a,i2.2)') &
+          vals(1), '-', vals(2), '-', vals(3), 'T', vals(5), ':', vals(6), ':', vals(7)
+    created_day = today_day()
+    verdict     = hv%verdict
+    reason      = hv%reason
+    source      = hv%source
+    probe_exit  = hv%probe_exit
+    peercopy_ok = hv%peercopy_ok
+    ring4_gbs   = hv%ring4_gbs
+    ring64_gbs  = hv%ring64_gbs
+    busbw_gbs   = hv%busbw_gbs
+    write(u, nml=edc_host_verdict, iostat=ios)
+    close(u)
+    if (ios /= 0) then
+      stat = ios
+      if (.not. file_unlink(tmp)) continue
+      return
+    end if
+    if (.not. file_rename(tmp, path)) then
+      stat = 1
+      if (.not. file_unlink(tmp)) continue
+    end if
+  end subroutine host_verdict_write
+
+  subroutine host_verdict_delete(path)
+    character(*), intent(in) :: path
+    if (.not. file_unlink(path)) continue
+  end subroutine host_verdict_delete
+
+  subroutine host_invalidate(devices)
+    !! Drop the cached verdict for this clique (after an in-process
+    !! correctness failure the cached OK is no longer trustworthy).
+    integer, intent(in) :: devices(:)
+    call host_verdict_delete(host_cache_path(host_signature(devices)))
+  end subroutine host_invalidate
+
+  ! ------------------------------------------------------------ the child
+
+  function host_probe_binary() result(bin)
+    !! EDC_PROBE_BIN > the build tree's tools dir > the configured install
+    !! bin dir > `edc_probe` on PATH; '' when none exists.
+    character(:), allocatable :: bin
+    logical :: ex
+    integer :: rc
+    bin = env_value('EDC_PROBE_BIN')
+    if (len_trim(bin) > 0) then
+      inquire(file=bin, exist=ex)
+      if (ex) return
+      bin = ''
+      return               ! an explicit path that does not exist is final
+    end if
+    bin = EDC_BUILD_BIN_DIR//'/edc_probe'
+    inquire(file=bin, exist=ex)
+    if (ex) return
+    bin = EDC_INSTALL_BIN_DIR//'/edc_probe'
+    inquire(file=bin, exist=ex)
+    if (ex) return
+    call execute_command_line('command -v edc_probe >/dev/null 2>&1', exitstat=rc)
+    if (rc == 0) then
+      bin = 'edc_probe'
+      return
+    end if
+    bin = ''
+  end function host_probe_binary
+
+  subroutine host_run_child(bin, devices, timeout_s, p2p_disable, hv, exit_code, logpath)
+    !! Run the edc_probe child under a watchdog and turn its exit status
+    !! into a verdict: 0 OK, 3 CORRUPT, 124/137/142/143 (timeout, SIGKILL,
+    !! SIGALRM, SIGTERM) HANG, 77 skip, anything else infrastructure
+    !! failure (UNKNOWN, not cached). The child's measurements are read
+    !! back from its --result namelist when it wrote one.
+    character(*),       intent(in)  :: bin
+    integer,            intent(in)  :: devices(:)
+    integer,            intent(in)  :: timeout_s
+    logical,            intent(in)  :: p2p_disable
+    type(host_verdict), intent(out) :: hv
+    integer,            intent(out) :: exit_code
+    character(*),       intent(in), optional :: logpath
+    character(:), allocatable :: tmpdir, res, log, base, prefix, cmd, devlist
+    character(16) :: pidtxt, num
+    integer :: i, rc, cs
+    logical :: have_result
+
+    write(pidtxt, '(i0)') c_getpid()
+    tmpdir = env_value('TMPDIR')
+    if (len_trim(tmpdir) == 0) tmpdir = '/tmp'
+    res = tmpdir//'/edc_probe_'//trim(pidtxt)//'.nml'
+    if (present(logpath)) then
+      log = trim(logpath)
+    else
+      log = tmpdir//'/edc_probe_'//trim(pidtxt)//'.log'
+    end if
+    devlist = ''
+    do i = 1, size(devices)
+      write(num, '(i0)') devices(i)
+      if (i > 1) devlist = devlist//','
+      devlist = devlist//trim(num)
+    end do
+    write(num, '(i0)') timeout_s
+    base = shell_squote(bin)//' --devices '//devlist//' --timeout '//trim(num)// &
+           ' --result '//shell_squote(res)
+    prefix = 'EDC_PROBE_MODE=inproc '
+    if (p2p_disable) prefix = prefix//'NCCL_P2P_DISABLE=1 '
+    write(num, '(i0)') timeout_s + 10
+    ! Two watchdog layers: the child's own alarm() and, when coreutils
+    ! `timeout` exists, a SIGTERM/SIGKILL from outside. No `exec`: the shell
+    ! stays the parent so a signal death surfaces as 128+signal.
+    cmd = 'if command -v timeout >/dev/null 2>&1; then '//prefix//'timeout -k 5 '// &
+          trim(num)//' '//base//'; else '//prefix//base//'; fi > '//shell_squote(log)//' 2>&1'
+    if (.not. file_unlink(res)) continue
+    exit_code = -1
+    call execute_command_line(cmd, wait=.true., exitstat=rc, cmdstat=cs)
+    if (cs /= 0) rc = -1
+    exit_code = rc
+    hv%probe_exit = rc
+    hv%source = 'child'
+    call read_child_result(res, hv, have_result)
+    select case (rc)
+    case (PROBE_EXIT_OK)
+      hv%verdict = HOST_VERDICT_OK
+      hv%reason  = 'ok'
+      if (have_result) then
+        if (.not. hv%peercopy_ok) then     ! belt and braces: the child exits 3 for this
+          hv%verdict = HOST_VERDICT_CORRUPT
+          hv%reason  = 'corrupt'
+        end if
+      end if
+    case (PROBE_EXIT_CORRUPT)
+      hv%verdict = HOST_VERDICT_CORRUPT
+      hv%reason  = 'corrupt'
+    case (124, 137, 142, 143)
+      hv%verdict = HOST_VERDICT_HANG
+      hv%reason  = 'hang'
+    case (PROBE_EXIT_SKIP)
+      hv%verdict = HOST_VERDICT_UNKNOWN
+      hv%reason  = 'skip'
+    case default
+      hv%verdict = HOST_VERDICT_UNKNOWN
+      hv%reason  = 'infra'
+    end select
+    if (.not. file_unlink(res)) continue
+    if (.not. present(logpath)) then
+      if (hv%reason /= 'infra') then
+        if (.not. file_unlink(log)) continue
+      else
+        print '(a,i0,a,a)', ' edc note: edc_probe child failed (exit ', rc, '); its output is in ', log
+      end if
+    end if
+  end subroutine host_run_child
+
+  subroutine read_child_result(path, hv, ok)
+    !! The child's --result namelist (measurements + verdict flags).
+    character(*),       intent(in)    :: path
+    type(host_verdict), intent(inout) :: hv
+    logical,            intent(out)   :: ok
+    integer :: u, ios
+    logical :: ran, peercopy_ok, correctness_ok
+    real :: ring4_gbs, ring64_gbs, busbw_gbs
+    integer :: tier
+    namelist /edc_probe_result/ ran, peercopy_ok, correctness_ok, ring4_gbs, ring64_gbs, busbw_gbs, tier
+    ok = .false.
+    open(newunit=u, file=path, status='old', action='read', iostat=ios)
+    if (ios /= 0) return
+    ran = .false.; peercopy_ok = .false.; correctness_ok = .false.
+    ring4_gbs = -1.0; ring64_gbs = -1.0; busbw_gbs = -1.0; tier = TIER_UNKNOWN
+    read(u, nml=edc_probe_result, iostat=ios)
+    close(u)
+    if (ios /= 0) return
+    hv%peercopy_ok = peercopy_ok
+    hv%ring4_gbs   = ring4_gbs
+    hv%ring64_gbs  = ring64_gbs
+    hv%busbw_gbs   = busbw_gbs
+    ok = .true.
+  end subroutine read_child_result
+
+  ! ------------------------------------------------------------ policy
+
+  function probe_timeout_s() result(t)
+    integer :: t
+    character(:), allocatable :: v
+    integer :: ios
+    t = HOST_PROBE_TIMEOUT_DEFAULT_S
+    v = env_value('EDC_PROBE_TIMEOUT')
+    if (len_trim(v) == 0) return
+    if (verify(trim(v), '0123456789') /= 0) return
+    read(v, *, iostat=ios) t
+    if (ios /= 0 .or. t < 1) t = HOST_PROBE_TIMEOUT_DEFAULT_S
+  end function probe_timeout_s
+
+  subroutine apply_host_policy(devices, tier, hv)
+    !! The per-process pre-init policy, in this order: the PCIe channel
+    !! default (NCCL_MIN_NCHANNELS=8 when unset, more than one GPU on a
+    !! PCIe tier), the host verdict (cache, else the child probe in mode
+    !! `child`), and the verdict's environment (NCCL_P2P_DISABLE=1 for
+    !! CORRUPT/HANG). Runs once per process; later calls return the
+    !! recorded verdict. Never fails: an unavailable child degrades to
+    !! source 'inproc' with a note, and the in-process probe then decides.
+    integer,            intent(in)  :: devices(:)
+    integer,            intent(in)  :: tier
+    type(host_verdict), intent(out) :: hv
+    character(:), allocatable :: mode, sig, path, bin
+    logical :: found, skip
+    integer :: n, ios, rc
+
+    if (policy_done) then
+      hv = policy_verdict
+      return
+    end if
+    n = size(devices)
+    call apply_channel_default(tier, n)
+
+    mode = env_value('EDC_PROBE_MODE')
+    if (len_trim(mode) == 0) mode = 'child'
+    if (mode /= 'child' .and. mode /= 'inproc' .and. mode /= 'off') then
+      print '(a,a,a)', ' edc note: EDC_PROBE_MODE="', mode, '" ignored (child|inproc|off) - child used'
+      mode = 'child'
+    end if
+    skip = (env_value('EDC_SKIP_PROBE') == '1')
+
+    hv = host_verdict()
+    if (n >= 2 .and. mode /= 'off') then
+      sig  = host_signature(devices)
+      path = host_cache_path(sig)
+      call host_verdict_read(path, sig, hv, found)
+      if (.not. found) then
+        hv = host_verdict()
+        hv%signature = sig
+        if (mode == 'child' .and. .not. skip) then
+          bin = host_probe_binary()
+          if (len_trim(bin) == 0) then
+            print '(a)', ' edc note: edc_probe not found (EDC_PROBE_BIN, build tree, install bin dir, PATH):'// &
+                         ' hazard verdict unavailable; the in-process probe decides'
+            hv%source = 'inproc'
+          else
+            call host_run_child(bin, devices, probe_timeout_s(), .false., hv, rc)
+            hv%signature = sig
+            if (hv%verdict /= HOST_VERDICT_UNKNOWN) then
+              call host_verdict_write(path, hv, ios)
+              if (ios /= 0) print '(a,a)', ' edc note: could not write the host verdict cache ', path
+            end if
+          end if
+        else
+          hv%source = merge('inproc', 'off   ', mode == 'inproc' .or. skip)
+        end if
+      end if
+    else
+      hv%source = 'off'
+    end if
+
+    call apply_verdict_env(hv)
+    policy_done    = .true.
+    policy_verdict = hv
+  end subroutine apply_host_policy
+
+  subroutine host_policy_adopt(hv, tier, n)
+    !! MPI ranks other than the node-local rank 0: take the broadcast
+    !! verdict, apply the same environment, mark the policy done.
+    type(host_verdict), intent(in) :: hv
+    integer,            intent(in) :: tier, n
+    if (policy_done) return
+    call apply_channel_default(tier, n)
+    policy_verdict = hv
+    policy_verdict%source = 'adopted'
+    call apply_verdict_env(policy_verdict)
+    policy_done = .true.
+  end subroutine host_policy_adopt
+
+  subroutine apply_channel_default(tier, n)
+    !! NCCL_MIN_NCHANNELS=8 when unset on a PCIe tier with more than one
+    !! GPU (measured +69 % AllReduce bus bandwidth on the host-bridge tier).
+    integer, intent(in) :: tier, n
+    if (n > 1 .and. (tier == TIER_PCIE_SWITCH .or. tier == TIER_PCIE_HOSTBRIDGE) &
+        .and. .not. env_is_set('NCCL_MIN_NCHANNELS')) then
+      call set_env('NCCL_MIN_NCHANNELS', '8')
+    end if
+  end subroutine apply_channel_default
+
+  subroutine apply_verdict_env(hv)
+    !! CORRUPT/HANG: NCCL_P2P_DISABLE=1 unless the user already set the
+    !! variable (theirs wins; say so). One note line either way.
+    type(host_verdict), intent(in) :: hv
+    if (hv%verdict /= HOST_VERDICT_CORRUPT .and. hv%verdict /= HOST_VERDICT_HANG) return
+    if (env_is_set('NCCL_P2P_DISABLE')) then
+      print '(a,a,a,a,a,a,a)', ' edc note: host verdict ', host_verdict_name(hv%verdict), &
+        ' (source: ', trim(hv%source), '); NCCL_P2P_DISABLE is already set to "', &
+        env_value('NCCL_P2P_DISABLE'), '" - left as is'
+      return
+    end if
+    call set_env('NCCL_P2P_DISABLE', '1')
+    if (hv%verdict == HOST_VERDICT_HANG) then
+      print '(a,a,a)', ' edc note: host verdict P2P_HANG (source: ', trim(hv%source), &
+        '): the pre-init probe hung on NCCL peer-to-peer; NCCL_P2P_DISABLE=1 applied to this'
+      print '(a)', '   process (SHM transport, slower). Fix the platform (IOMMU/ACS),'
+      print '(a)', '   then run edc_doctor --reset.'
+    else
+      print '(a,a,a)', ' edc note: host verdict P2P_CORRUPT (source: ', trim(hv%source), &
+        '): the pre-init probe found fp64 corruption over NCCL peer-to-peer; NCCL_P2P_DISABLE=1'
+      print '(a)', '   applied to this process (SHM transport, slower). Fix the platform,'
+      print '(a)', '   then run edc_doctor --reset.'
+    end if
+  end subroutine apply_verdict_env
+
+  pure function host_policy_done() result(done)
+    logical :: done
+    done = policy_done
+  end function host_policy_done
+
+  subroutine host_policy_reset()
+    !! Forget the per-process policy (tests only: lets one process
+    !! exercise several verdict scenarios). Does not touch the environment.
+    policy_done = .false.
+    policy_verdict = host_verdict()
+  end subroutine host_policy_reset
+
+  function host_policy_verdict() result(v)
+    !! The verdict this process applied (HOST_VERDICT_UNKNOWN before the
+    !! first create).
+    integer :: v
+    v = policy_verdict%verdict
+  end function host_policy_verdict
+
+  function host_policy_source() result(s)
+    !! 'cache' | 'child' | 'inproc' | 'off' | 'adopted' | 'none'.
+    character(:), allocatable :: s
+    s = trim(policy_verdict%source)
+  end function host_policy_source
+
+  ! ------------------------------------------------------------ MPI transport
+
+  subroutine host_verdict_encode(hv, ints, reals)
+    !! Flatten a verdict for a broadcast (the MPI module owns the MPI calls).
+    type(host_verdict), intent(in)  :: hv
+    integer,            intent(out) :: ints(HOST_ENC_INTS)
+    real,               intent(out) :: reals(HOST_ENC_REALS)
+    ints = [hv%verdict, hv%probe_exit, merge(1, 0, hv%peercopy_ok), &
+            reason_code(hv%reason), source_code(hv%source), 0]
+    reals = [hv%ring4_gbs, hv%ring64_gbs, hv%busbw_gbs]
+  end subroutine host_verdict_encode
+
+  subroutine host_verdict_decode(ints, reals, hv)
+    integer,            intent(in)  :: ints(HOST_ENC_INTS)
+    real,               intent(in)  :: reals(HOST_ENC_REALS)
+    type(host_verdict), intent(out) :: hv
+    hv%verdict     = ints(1)
+    hv%probe_exit  = ints(2)
+    hv%peercopy_ok = (ints(3) == 1)
+    hv%reason      = reason_text(ints(4))
+    hv%source      = source_text(ints(5))
+    hv%ring4_gbs   = reals(1)
+    hv%ring64_gbs  = reals(2)
+    hv%busbw_gbs   = reals(3)
+  end subroutine host_verdict_decode
+
+  pure function reason_code(r) result(c)
+    character(*), intent(in) :: r
+    integer :: c
+    select case (trim(r))
+    case ('ok');      c = 1
+    case ('corrupt'); c = 2
+    case ('hang');    c = 3
+    case ('infra');   c = 4
+    case ('skip');    c = 5
+    case default;     c = 0
+    end select
+  end function reason_code
+
+  pure function reason_text(c) result(r)
+    integer, intent(in) :: c
+    character(16) :: r
+    select case (c)
+    case (1); r = 'ok'
+    case (2); r = 'corrupt'
+    case (3); r = 'hang'
+    case (4); r = 'infra'
+    case (5); r = 'skip'
+    case default; r = 'unknown'
+    end select
+  end function reason_text
+
+  pure function source_code(s) result(c)
+    character(*), intent(in) :: s
+    integer :: c
+    select case (trim(s))
+    case ('cache');   c = 1
+    case ('child');   c = 2
+    case ('inproc');  c = 3
+    case ('off');     c = 4
+    case ('adopted'); c = 5
+    case default;     c = 0
+    end select
+  end function source_code
+
+  pure function source_text(c) result(s)
+    integer, intent(in) :: c
+    character(16) :: s
+    select case (c)
+    case (1); s = 'cache'
+    case (2); s = 'child'
+    case (3); s = 'inproc'
+    case (4); s = 'off'
+    case (5); s = 'adopted'
+    case default; s = 'none'
+    end select
+  end function source_text
+
+end module edc_host

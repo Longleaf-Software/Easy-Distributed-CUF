@@ -1,0 +1,262 @@
+module edc_kinds
+  !! Public constants, the error-handling policy, and debug guards shared by
+  !! every edc module.
+  !!
+  !! Reduction-op constants are rename-re-exports of NCCL's own
+  !! `type(ncclRedOp)` parameters, so they pass straight through to the
+  !! shipped binding with no translation table.
+  use nccl, only: ncclResult, ncclSuccess, ncclGetErrorString, ncclRedOp, &
+                  op_sum  => ncclSum,  &
+                  op_prod => ncclProd, &
+                  op_max  => ncclMax,  &
+                  op_min  => ncclMin,  &
+                  op_avg  => ncclAvg
+  use cudafor, only: cudaSuccess, cudaGetErrorString
+  use, intrinsic :: iso_c_binding, only: c_ptr
+  implicit none
+  private
+
+  public :: ncclResult, ncclSuccess, ncclGetErrorString, ncclRedOp
+  public :: op_sum, op_prod, op_max, op_min, op_avg
+  public :: TIER_UNKNOWN, TIER_NVLINK, TIER_PCIE_SWITCH, &
+            TIER_PCIE_HOSTBRIDGE, TIER_MULTINODE
+  public :: tier_name
+  public :: check, check_cuda, edc_fail
+  public :: group_depth, group_note_begin, group_note_end
+  public :: EDC_ECOUNT, EDC_ECORRUPT, EDC_EHOSTMPI
+  ! the host-MPI transport contract (1.1): ids, the backend record a
+  ! communicator carries, and the op-id mapping
+  public :: EDC_TRANSPORT_NCCL, EDC_TRANSPORT_HOSTMPI
+  public :: host_transport_t, ht_p2p_i, ht_coll_i, ht_ctl_i, ht_op_id
+  public :: HT_KIND_R8, HT_KIND_R4, HT_KIND_I4, HT_KIND_I8
+  public :: HT_OP_SUM, HT_OP_PROD, HT_OP_MAX, HT_OP_MIN, HT_OP_AVG
+  public :: HT_ALLREDUCE, HT_BCAST, HT_REDUCE, HT_ALLGATHER, HT_REDSCAT, HT_SEND, HT_RECV
+
+  !> Interconnect tiers. PCIe tiers are first-class: correctness-equal,
+  !> performance-reduced, never refused.
+  integer, parameter :: TIER_UNKNOWN         = 0
+  integer, parameter :: TIER_NVLINK          = 1
+  integer, parameter :: TIER_PCIE_SWITCH     = 2
+  integer, parameter :: TIER_PCIE_HOSTBRIDGE = 3
+  integer, parameter :: TIER_MULTINODE       = 4
+
+  !> Core-layer stat codes (block 23001+; the halo layer owns 20001+, the
+  !> pencil layer 21001+, create_from_mpi 22001+; raw NCCL results 0..7 and
+  !> CUDA runtime codes share the channel below 20001). Rank-local checks:
+  !> a rank that refuses does not tell its peers.
+  integer, parameter :: EDC_ECOUNT = 23001
+    !! A collective buffer holds more than huge(0) = 2**31-1 elements
+    !! (per buffer, including derived counts: allgather receive =
+    !! sendcount*nranks, reduce_scatter send = recvcount*nranks). Refused
+    !! before any NCCL call; split the transfer (int64 counts are a 1.x item).
+  integer, parameter :: EDC_ECORRUPT = 23002
+    !! The init probe's fp64 every-element round-trip found wrong values in
+    !! a process that can no longer switch NCCL transport (the pre-init
+    !! child probe was unavailable or disabled, or the SHM path itself
+    !! failed). No communicator is created: relaunch with
+    !! NCCL_P2P_DISABLE=1 and run edc_doctor.
+
+  integer, parameter :: EDC_EHOSTMPI = 23003
+    !! The host-MPI transport (create_from_mpi with transport =
+    !! EDC_TRANSPORT_HOSTMPI, or EDC_TRANSPORT=hostmpi) reported an MPI
+    !! error; the message carries MPI's text.  Rank-local.
+
+  !> Transport ids (1.1).  NCCL = the production data plane (every 1.0
+  !> semantic).  HOSTMPI = a TEST transport: no NCCL handle, every message
+  !> and collective staged through host memory and MPI, device = mod(node-
+  !> local rank, GPU count) WITHOUT the one-rank-per-GPU refusal -- so a
+  !> 4-rank two-axis decomposition can run for CORRECTNESS on a 2-GPU
+  !> host.  Pairing semantics equal NCCL's (FIFO per ordered pair, one
+  !> constant tag, groups issue at the outermost end_group), so the
+  !> posting-order rules of the halo engine hold verbatim.  Not a
+  !> performance path: every call synchronises.
+  integer, parameter :: EDC_TRANSPORT_NCCL    = 0
+  integer, parameter :: EDC_TRANSPORT_HOSTMPI = 1
+
+  !> The type-erased contract the host transport is implemented against
+  !> (in edc_mpi, the only MPI compilation unit; the core never names
+  !> MPI).  Element kinds and reduction ops as small ids; buffers as host
+  !> C pointers of `count` elements of that kind; complex kinds travel as
+  !> 2n reals of their base kind (as they do over NCCL).
+  integer, parameter :: HT_KIND_R8 = 1, HT_KIND_R4 = 2, HT_KIND_I4 = 3, HT_KIND_I8 = 4
+  integer, parameter :: HT_OP_SUM = 1, HT_OP_PROD = 2, HT_OP_MAX = 3, HT_OP_MIN = 4, HT_OP_AVG = 5
+  integer, parameter :: HT_ALLREDUCE = 1, HT_BCAST = 2, HT_REDUCE = 3, HT_ALLGATHER = 4, &
+                        HT_REDSCAT = 5, HT_SEND = 6, HT_RECV = 7
+
+  abstract interface
+    subroutine ht_p2p_i(nops, commval, dir, peer, ekind, count, bufs, stat, errmsg)
+      !! Post nops sends (dir = HT_SEND) and receives (HT_RECV) as one
+      !! deadlock-free batch (Isend/Irecv + Waitall) and return when every
+      !! buffer may be reused / read.  commval = the integer MPI communicator
+      !! handle of each op (all ops of one call normally share it).
+      import :: c_ptr
+      integer,      intent(in)  :: nops
+      integer,      intent(in)  :: commval(nops), dir(nops), peer(nops), ekind(nops), count(nops)
+      type(c_ptr),  intent(in)  :: bufs(nops)
+      integer,      intent(out) :: stat
+      character(*), intent(out) :: errmsg
+    end subroutine ht_p2p_i
+    subroutine ht_coll_i(commval, what, ekind, opid, root, sendbuf, recvbuf, count, stat, errmsg)
+      !! One collective (HT_ALLREDUCE .. HT_REDSCAT) over host buffers:
+      !! `count` is the per-rank element count (allgather: the send count,
+      !! reduce_scatter: the receive count); HT_OP_AVG is performed as a
+      !! SUM (the caller scales).
+      import :: c_ptr
+      integer,      intent(in)  :: commval, what, ekind, opid, root, count
+      type(c_ptr),  intent(in)  :: sendbuf, recvbuf
+      integer,      intent(out) :: stat
+      character(*), intent(out) :: errmsg
+    end subroutine ht_coll_i
+    subroutine ht_ctl_i(commval, code)
+      !! code >= 0: abort the job with that code; code < 0: free the communicator.
+      integer, intent(in) :: commval, code
+    end subroutine ht_ctl_i
+  end interface
+
+  type :: host_transport_t
+    integer :: commval = -1
+    procedure(ht_p2p_i),  pointer, nopass :: p2p  => null()
+    procedure(ht_coll_i), pointer, nopass :: coll => null()
+    procedure(ht_ctl_i),  pointer, nopass :: ctl  => null()
+  end type host_transport_t
+
+  !> Module-level group-nesting counter (single-process model: one thread
+  !> drives all GPUs, so a plain module variable is the whole story).
+  !> Maintained by begin_group/end_group; debug builds guard misuse.
+  integer, save :: group_depth = 0
+
+contains
+
+  pure function ht_op_id(op) result(id)
+    !! The transport's op id of a NCCL reduction op (HT_OP_SUM .. HT_OP_AVG).
+    type(ncclRedOp), intent(in) :: op
+    integer :: id
+    select case (op%member)
+    case (0);      id = HT_OP_SUM
+    case (1);      id = HT_OP_PROD
+    case (2);      id = HT_OP_MAX
+    case (3);      id = HT_OP_MIN
+    case (4);      id = HT_OP_AVG
+    case default;  id = HT_OP_SUM
+    end select
+  end function ht_op_id
+
+  function tier_name(tier) result(name)
+    !! Human-readable tier label for warnings and the doctor tool.
+    integer, intent(in) :: tier
+    character(:), allocatable :: name
+    select case (tier)
+    case (TIER_NVLINK);          name = 'NVLINK'
+    case (TIER_PCIE_SWITCH);     name = 'PCIE_SWITCH'
+    case (TIER_PCIE_HOSTBRIDGE); name = 'PCIE_HOSTBRIDGE'
+    case (TIER_MULTINODE);       name = 'MULTINODE'
+    case default;                name = 'UNKNOWN'
+    end select
+  end function tier_name
+
+  subroutine check(rc, where, rank, stat, errmsg)
+    !! Error policy for NCCL results: if `stat` is present it receives the
+    !! raw enum value (0 = success) and `errmsg` (when present) the message;
+    !! if `stat` is absent and the call failed, print rank, procedure name,
+    !! and ncclGetErrorString text, then error stop. No wrapper procedure
+    !! RETURNS a type(ncclResult) (raw NCCL types remain reachable through
+    !! the re-exported nccl module and communicator%raw — the documented
+    !! escape hatch, outside edc's semver).
+    type(ncclResult),  intent(in)            :: rc
+    character(*),      intent(in)            :: where
+    integer,           intent(in)            :: rank
+    integer,           intent(out), optional :: stat
+    character(*),      intent(out), optional :: errmsg
+
+    if (rc == ncclSuccess) then
+      if (present(stat))   stat = 0
+      if (present(errmsg)) errmsg = ''
+      return
+    end if
+
+    if (present(stat)) then
+      stat = rc%member
+      if (stat == 0) stat = -1   ! never report a failure as 0
+      if (present(errmsg)) &
+        errmsg = trim(where)//' (rank '//trim(itoa(rank))//'): '// &
+                 trim(ncclGetErrorString(rc))
+    else
+      print *, 'edc FATAL: ', trim(where), ' rank ', rank, ': ', &
+               ncclGetErrorString(rc)
+      error stop
+    end if
+  end subroutine check
+
+  subroutine check_cuda(istat, where, rank, stat, errmsg)
+    !! Same policy as check(), for CUDA runtime return codes.
+    integer,      intent(in)            :: istat
+    character(*), intent(in)            :: where
+    integer,      intent(in)            :: rank
+    integer,      intent(out), optional :: stat
+    character(*), intent(out), optional :: errmsg
+
+    if (istat == cudaSuccess) then
+      if (present(stat))   stat = 0
+      if (present(errmsg)) errmsg = ''
+      return
+    end if
+
+    if (present(stat)) then
+      stat = istat
+      if (present(errmsg)) &
+        errmsg = trim(where)//' (rank '//trim(itoa(rank))//'): '// &
+                 trim(cudaGetErrorString(istat))
+    else
+      print *, 'edc FATAL: ', trim(where), ' rank ', rank, ': ', &
+               cudaGetErrorString(istat)
+      error stop
+    end if
+  end subroutine check_cuda
+
+  subroutine edc_fail(code, where, msg, rank, stat, errmsg)
+    !! Error policy for edc's own (non-NCCL, non-CUDA) refusals, mirroring
+    !! check(): with stat= present the code and message are returned, else
+    !! the message is printed as `edc FATAL` and the program error stops.
+    integer,      intent(in)            :: code, rank
+    character(*), intent(in)            :: where, msg
+    integer,      intent(out), optional :: stat
+    character(*), intent(out), optional :: errmsg
+    if (present(stat)) then
+      stat = code
+      if (present(errmsg)) &
+        errmsg = trim(where)//' (rank '//trim(itoa(rank))//'): '//trim(msg)
+    else
+      print *, 'edc FATAL: ', trim(where), ' rank ', rank, ': ', trim(msg)
+      error stop
+    end if
+  end subroutine edc_fail
+
+  subroutine group_note_begin()
+    !! Called by begin_group().
+    group_depth = group_depth + 1
+  end subroutine group_note_begin
+
+  subroutine group_note_end()
+    !! Called by end_group(). In debug builds an end_group with no matching
+    !! begin_group is a hard programming error.
+#ifdef EDC_DEBUG
+    if (group_depth == 0) then
+      print *, 'edc DEBUG: end_group() without matching begin_group()'
+      error stop
+    end if
+#endif
+    ! Release builds clamp at 0 — an unmatched end_group used to
+    ! leave the counter at -1 forever (complete-per-call halos refused, the
+    ! begin forms unguarded); NCCL still reports the misuse to the caller.
+    group_depth = max(0, group_depth - 1)
+  end subroutine group_note_end
+
+  function itoa(i) result(s)
+    integer, intent(in) :: i
+    character(:), allocatable :: s
+    character(range(i)+2) :: buf
+    write(buf, '(i0)') i
+    s = trim(buf)
+  end function itoa
+
+end module edc_kinds

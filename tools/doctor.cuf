@@ -1,0 +1,629 @@
+program doctor
+  !! edc_doctor — platform validation for multi-GPU NCCL use. Run it before
+  !! the first production run on any new machine, and again after changing
+  !! the driver, the BIOS or the kernel command line.
+  !!
+  !! Sections: library and toolchain provenance; device inventory and
+  !! topology; platform (CPU class, IOMMU state, kernel parameters, ACS on
+  !! the GPUs' upstream bridges, PCIe link width, Xid count); the hazard
+  !! probe, run through the same edc_probe child the library uses (a hang
+  !! ends the child, not the doctor) with a re-test on the SHM transport
+  !! when the P2P path hangs or corrupts; bandwidth against the tier's
+  !! reference band; SM clock state.
+  !!
+  !! Verdict and exit code: PASS (0) — P2P sound; DEGRADED (5) — the
+  !! platform corrupts or hangs over P2P and edc will run on SHM until it
+  !! is fixed (the remedy is printed); FAIL (4) — no working transport or
+  !! an infrastructure error. The verdict is written to the same host
+  !! cache the library reads (~/.cache/edc/host_<sig>.nml), so a doctor
+  !! run pays the first-run probe for the applications that follow.
+  !!
+  !! Options: --export   print `export NCCL_...` lines for launcher scripts
+  !!                     (nothing else on stdout; eval "$(edc_doctor --export)")
+  !!          --json     one JSON object with the findings
+  !!          --reset    delete the cached verdict first (after a platform fix)
+  !!          --no-probe skip the probe (platform report only)
+  !!          --timeout <s>  child watchdog (default 60)
+  use cudafor
+  use, intrinsic :: iso_fortran_env, only: error_unit, output_unit
+  use nccl, only: ncclResult, ncclSuccess, ncclGetVersion
+  use edc_kinds
+  use edc_env
+  use edc_nvml
+  use edc_discovery
+  use edc_host
+  use edc_version_info
+  use edc_bands   ! the one band source (doctor, t23, README)
+  implicit none
+
+  integer, parameter :: EXIT_FAIL = 4, EXIT_DEGRADED = 5
+
+  type(gpu_topology) :: topo
+  type(host_verdict) :: hv, hv_cached, hv_retest
+  type(ncclResult) :: rc
+  integer :: ver, ndev, i, istat, tier, stat, drv, rt, out, timeout, ios
+  integer :: temp, mw, gpct, mpct, gen, width
+  integer :: clk_before(64), clk_after(64), clk_max(64), n
+  integer :: bi, exit_code, child_rc
+  real :: ring_pergpu
+  character(256) :: errmsg
+  character(1024) :: arg
+  character(:), allocatable :: sig, cache, bin, iommu, cmdline, uvm, acs_summary, cpu, logpath
+  logical :: export_mode, json_mode, reset, no_probe, found, clocks_low, degraded, failed
+  logical :: retest_ok, hang_seen, corrupt_seen
+  integer :: xid_count
+
+  export_mode = .false.; json_mode = .false.; reset = .false.; no_probe = .false.
+  timeout = HOST_PROBE_TIMEOUT_DEFAULT_S
+  i = 1
+  do while (i <= command_argument_count())
+    call get_command_argument(i, arg)
+    select case (trim(arg))
+    case ('--export');   export_mode = .true.
+    case ('--json');     json_mode = .true.
+    case ('--reset');    reset = .true.
+    case ('--no-probe'); no_probe = .true.
+    case ('--timeout')
+      i = i + 1
+      call get_command_argument(i, arg)
+      read(arg, *, iostat=ios) timeout
+      if (ios /= 0 .or. timeout < 1) then
+        write(error_unit, '(a)') 'edc_doctor: --timeout needs a positive integer'
+        stop 2
+      end if
+    case ('-h', '--help')
+      print '(a)', 'usage: edc_doctor [--export] [--json] [--reset] [--no-probe] [--timeout s]'
+      stop
+    case default
+      write(error_unit, '(a,a)') 'edc_doctor: unknown argument ', trim(arg)
+      stop 2
+    end select
+    i = i + 1
+  end do
+  ! Diagnostics go to stdout normally, to stderr under --export/--json so
+  ! stdout carries only the machine-readable lines.
+  out = output_unit
+  if (export_mode .or. json_mode) out = error_unit
+
+  exit_code = 0
+  degraded = .false.
+  failed = .false.
+  hang_seen = .false.
+  corrupt_seen = .false.
+  retest_ok = .false.
+  xid_count = -1
+
+  write(out, '(a)') '=============================================================='
+  write(out, '(a)') ' edc doctor — multi-GPU platform validation'
+  write(out, '(a)') '=============================================================='
+  write(out, '(a,a)') ' ', edc_version()
+
+  ! --- versions ---
+  rc = ncclGetVersion(ver)
+  if (rc /= ncclSuccess) then
+    write(out, '(a)') ' FAIL: ncclGetVersion did not succeed'
+    stop 1
+  end if
+  istat = cudaDriverGetVersion(drv)
+  istat = cudaRuntimeGetVersion(rt)
+  write(out, '(a,i0,a,i0,a,i0)') ' NCCL version code: ', ver, '   CUDA driver: ', drv, '   runtime: ', rt
+
+  ! --- device inventory + topology ---
+  istat = cudaGetDeviceCount(ndev)
+  if (istat /= cudaSuccess .or. ndev < 1) then
+    write(out, '(a)') ' FAIL: no CUDA devices visible'
+    stop 2
+  end if
+  call discover(topo, stat=stat, errmsg=errmsg)
+  if (stat /= 0) then
+    write(out, '(a,a)') ' FAIL: discovery: ', trim(errmsg)
+    stop 3
+  end if
+  if (out == output_unit) call describe_topology(topo)
+  block
+    type(cudaDeviceProp) :: prop
+    character(8) :: cc
+    do i = 1, topo%ndevices
+      istat = cudaGetDeviceProperties(prop, topo%devs(i))
+      if (istat /= cudaSuccess) cycle
+      write(cc, '(a,i0,i0)') 'cc', prop%major, prop%minor
+      if (index(EDC_BUILD_GPU_ARCHS, trim(cc)) == 0) then
+        write(out, '(a,i0,a,a,a,a,a)') ' WARN: dev ', topo%devs(i), ' is ', trim(cc), &
+          ' but this build compiled for [', EDC_BUILD_GPU_ARCHS, &
+          '] — kernels will JIT from PTX (if embedded) or fail; rebuild with EDC_GPU_ARCHS.'
+      end if
+    end do
+  end block
+  tier = classify_tier(topo)
+  write(out, '(a,a)') ' interconnect tier: ', tier_name(tier)
+  if (.not. topo%homogeneous) &
+    write(out, '(a)') ' NOTE: heterogeneous clique — static partitioning will be uneven.'
+
+  ! --- platform section ---
+  write(out, '(a)') '--------------------------------------------------------------'
+  write(out, '(a)') ' platform'
+  cpu = cpu_model()
+  write(out, '(a,a)') '   cpu: ', cpu
+  if (topo%min_ancestor >= 0) then
+    select case (topo%min_ancestor)
+    case (:20); write(out, '(a)') '   root complex: GPUs share a PCIe switch (single root complex)'
+    case (30);  write(out, '(a)') '   root complex: GPUs share one host bridge (single root complex)'
+    case (40);  write(out, '(a)') '   root complex: GPUs on different host bridges of one NUMA node'
+    case default; write(out, '(a)') '   root complex: GPUs on different NUMA nodes / sockets (SYS path)'
+    end select
+  end if
+  iommu = iommu_state()
+  cmdline = cmdline_flags()
+  uvm = uvm_param()
+  write(out, '(a,a)') '   iommu: ', iommu
+  write(out, '(a,a)') '   kernel cmdline: ', cmdline
+  write(out, '(a,a)') '   nvidia_uvm uvm_disable_iommu: ', uvm
+  if (nvml_available()) then
+    do i = 1, topo%ndevices
+      call nvml_pcie_link(topo%devs(i), gen, width)
+      if (width > 0 .and. width < 16) then
+        write(out, '(a,i0,a,i0,a,i0,a)') '   pcie dev ', topo%devs(i), ': gen', gen, ' x', width, &
+          '  (x8 or narrower: expect about half the x16 band; consumer platforms bifurcate two slots)'
+      else
+        write(out, '(a,i0,a,i0,a,i0,a)') '   pcie dev ', topo%devs(i), ': gen', gen, ' x', width, &
+          '  (current link state; the generation downshifts at idle)'
+      end if
+    end do
+  end if
+  acs_summary = acs_report(out)
+  xid_count = xid_lines()
+  if (xid_count >= 0) then
+    write(out, '(a,i0,a)') '   xid events in the kernel log: ', xid_count, &
+      merge(' (check dmesg: Xid 62/154 = GSP faults under sustained load)', &
+            '                                                              ', xid_count > 0)
+  else
+    write(out, '(a)') '   xid events: unknown (kernel log not readable; try as root)'
+  end if
+  if (tier /= TIER_NVLINK .and. topo%ndevices >= 2) then
+    if (index(iommu, 'active') > 0 .and. index(cmdline, 'iommu=pt') == 0 .and. &
+        index(cmdline, 'amd_iommu=off') == 0) then
+      write(out, '(a)') '   NOTE: PCIe tier with the IOMMU active and no iommu=pt / amd_iommu=off:'
+      write(out, '(a)') '   the at-risk class for the NCCL P2P hang. The probe'
+      write(out, '(a)') '   below runs in a child process, so a hang is reported, not suffered.'
+    end if
+  end if
+
+  ! --- NVML health snapshot ---
+  if (nvml_available()) then
+    do i = 1, topo%ndevices
+      temp = nvml_temperature_c(topo%devs(i))
+      mw   = nvml_power_mw(topo%devs(i))
+      call nvml_utilization(topo%devs(i), gpct, mpct)
+      write(out, '(a,i0,a,i0,a,f7.1,a,i0,a)') '   dev ', topo%devs(i), ': ', temp, ' C, ', &
+        real(mw)/1000.0, ' W, util ', gpct, ' %'
+    end do
+  end if
+
+  if (topo%ndevices < 2) then
+    write(out, '(a)') '=============================================================='
+    write(out, '(a)') ' single GPU: no interconnect to probe. DOCTOR PASS.'
+    if (json_mode) call print_json()
+    stop
+  end if
+  if (.not. topo%p2p_all) then
+    write(out, '(a)') ' NOTE: peer access missing for at least one pair; NCCL will'
+    write(out, '(a)') ' use SHM host-staging for those pairs (correct, slower).'
+  end if
+
+  ! --- the hazard probe (child process) ---
+  sig   = host_signature(topo%devs)
+  cache = host_cache_path(sig)
+  write(out, '(a)') '--------------------------------------------------------------'
+  write(out, '(a,a)') ' host signature: ', sig
+  if (reset) then
+    call host_verdict_delete(cache)
+    write(out, '(a,a)') ' cached verdict deleted: ', cache
+  end if
+  call host_verdict_read(cache, sig, hv_cached, found)
+  if (found) then
+    write(out, '(a,a,a,a,a,a)') ' cached verdict: ', host_verdict_name(hv_cached%verdict), &
+      ' (', trim(hv_cached%created), ') in ', cache
+  else
+    write(out, '(a,a)') ' cached verdict: none (', cache, ')'
+  end if
+
+  if (no_probe) then
+    write(out, '(a)') ' probe skipped (--no-probe)'
+    hv = hv_cached
+    if (.not. found) hv = host_verdict()
+  else
+    bin = host_probe_binary()
+    if (len_trim(bin) == 0) then
+      write(out, '(a)') ' FAIL: edc_probe binary not found (EDC_PROBE_BIN, build tree, install bin dir, PATH)'
+      failed = .true.
+      hv = host_verdict()
+    else
+      write(out, '(a,a,a,i0,a)') ' running the hazard probe in a child (', bin, ', watchdog ', timeout, ' s)'
+      n = min(topo%ndevices, 64)
+      clk_before = -1; clk_after = -1; clk_max = -1
+      if (nvml_available()) then
+        do i = 1, n
+          clk_before(i) = nvml_clock_sm_mhz(topo%devs(i))
+          clk_max(i)    = nvml_max_clock_sm_mhz(topo%devs(i))
+        end do
+      end if
+      logpath = scratch_path('edc_doctor_probe.log')
+      call host_run_child(bin, topo%devs, timeout, .false., hv, child_rc, logpath)
+      if (nvml_available()) then
+        do i = 1, n
+          clk_after(i) = nvml_clock_sm_mhz(topo%devs(i))
+        end do
+      end if
+      call echo_file(logpath, out, '   | ')
+      hv%signature = sig
+      write(out, '(a,a,a,i0,a)') ' probe verdict: ', host_verdict_name(hv%verdict), ' (child exit ', child_rc, ')'
+      select case (hv%verdict)
+      case (HOST_VERDICT_OK)
+        continue
+      case (HOST_VERDICT_HANG, HOST_VERDICT_CORRUPT)
+        hang_seen    = (hv%verdict == HOST_VERDICT_HANG)
+        corrupt_seen = (hv%verdict == HOST_VERDICT_CORRUPT)
+        write(out, '(a)') ' re-testing with NCCL_P2P_DISABLE=1 (SHM transport) ...'
+        call host_run_child(bin, topo%devs, timeout, .true., hv_retest, child_rc, logpath)
+        call echo_file(logpath, out, '   | ')
+        retest_ok = (hv_retest%verdict == HOST_VERDICT_OK)
+        write(out, '(a,a,a,i0,a)') ' SHM re-test: ', host_verdict_name(hv_retest%verdict), &
+          ' (child exit ', child_rc, ')'
+        if (retest_ok) then
+          degraded = .true.
+        else
+          failed = .true.
+        end if
+      case default
+        write(out, '(a,a,a)') ' FAIL: the probe could not decide (', trim(hv%reason), ')'
+        failed = .true.
+      end select
+      if (hv%verdict /= HOST_VERDICT_UNKNOWN) then
+        call host_verdict_write(cache, hv, ios)
+        if (ios == 0) then
+          write(out, '(a,a)') ' verdict cached for the library: ', cache
+        else
+          write(out, '(a,a)') ' WARN: could not write the verdict cache ', cache
+        end if
+      end if
+      if (.not. file_unlink(logpath)) continue
+    end if
+  end if
+
+  ! --- bandwidth against the band, clock state ---
+  if (hv%ring64_gbs > 0.0) then
+    ring_pergpu = hv%ring64_gbs / real(topo%ndevices)
+    write(out, '(a,i0,a)')   ' probe summary (host-timed, best of 5, n=', topo%ndevices, ' GPUs, MiB = 2^20):'
+    write(out, '(a,f8.2,a)') '   ring   4 MiB sendrecv: ', hv%ring4_gbs, ' GB/s aggregate (latency-dominated; not banded)'
+    if (topo%ndevices == 2) then
+      write(out, '(a,f8.2,a,f8.2,a)') '   ring  64 MiB sendrecv: ', hv%ring64_gbs, &
+        ' GB/s aggregate (= bidirectional pair aggregate) = ', ring_pergpu, ' GB/s per GPU per direction'
+    else
+      write(out, '(a,f8.2,a,f8.2,a)') '   ring  64 MiB sendrecv: ', hv%ring64_gbs, &
+        ' GB/s aggregate = ', ring_pergpu, ' GB/s per GPU per direction'
+    end if
+    write(out, '(a,f8.2,a)') '   allreduce 64 MiB busbw (nccl-tests formula): ', hv%busbw_gbs, ' GB/s per GPU'
+    write(out, '(a,l1)') '   peer copy (cudaMemcpyPeer, every element): ', hv%peercopy_ok
+    bi = edc_band_index(tier)
+    if (bi > 0) then
+      write(out, '(a,a)') '   link spec: ', edc_band_spec_text(tier)
+      if (EDC_BAND_RING64_PERGPU_LO(bi) > 0.0) then
+        write(out, '(a,f6.1,a,f6.1,a,f6.1,a,f6.1,a)') '   band (edc probe metric, per GPU per direction): ring ', &
+          EDC_BAND_RING64_PERGPU_LO(bi), '-', EDC_BAND_RING64_PERGPU_HI(bi), ', busbw ', &
+          EDC_BAND_BUSBW_LO(bi), '-', EDC_BAND_BUSBW_HI(bi), '  [' // edc_band_ref_host(tier) // ']'
+        if (ring_pergpu < EDC_BAND_RING64_PERGPU_LO(bi) .and. .not. degraded) then
+          write(out, '(a)') '   NOTE: below the reference band — cold SM clocks (docs/platform-notes.md P1), ' // &
+                            'a narrower link, or a slower path.'
+        end if
+      else
+        write(out, '(a)') '   band: no measured reference for this tier (spec text above).'
+      end if
+    end if
+    if (tier == TIER_NVLINK .and. topo%ndevices == 2 .and. hv%ring64_gbs < 40.0 .and. .not. degraded) then
+      write(out, '(a)') '   ADVISORY: NVLink tier but the 64 MiB pair aggregate is below 40 GB/s —'
+      write(out, '(a)') '   NCCL appears to be using SHM/host staging rather than NVLink. Check'
+      write(out, '(a)') '   NCCL_DEBUG=INFO for "P2P/direct pointer" vs "SHM", nvidia-smi nvlink -s,'
+      write(out, '(a)') '   and that NCCL_P2P_DISABLE is unset.'
+    end if
+    if (nvml_available() .and. .not. no_probe) then
+      clocks_low = .false.
+      do i = 1, n
+        write(out, '(a,i0,a,i0,a,i0,a,i0,a)') '   clocks.sm dev ', topo%devs(i), ': ', clk_before(i), ' -> ', &
+          clk_after(i), ' MHz (max ', clk_max(i), ')'
+        if (clk_after(i) > 0 .and. clk_max(i) > 0) then
+          if (real(clk_after(i)) < 0.8 * real(clk_max(i))) clocks_low = .true.
+        end if
+      end do
+      if (clocks_low) then
+        write(out, '(a)') '   NOTE: the SM clock stayed below boost under NCCL-only load (docs/platform-notes.md P1):'
+        write(out, '(a)') '   expect ~30-40 % below the locked-clock band. For peak numbers warm the GPUs'
+        write(out, '(a)') '   or lock clocks: sudo nvidia-smi -lgc <max>,<max> (restore with -rgc).'
+      end if
+    end if
+  end if
+
+  ! --- verdict ---
+  write(out, '(a)') '=============================================================='
+  if (failed) then
+    write(out, '(a)') ' DOCTOR FAIL: no working multi-GPU transport was proven on this machine.'
+    if (hang_seen .or. corrupt_seen) then
+      write(out, '(a)') ' Peer-to-peer failed AND the SHM re-test did not pass: fix the platform'
+      write(out, '(a)') ' (below) and check the driver/NCCL installation (see the probe output above).'
+      call print_remedy(out)
+    end if
+    exit_code = EXIT_FAIL
+  else if (degraded) then
+    write(out, '(a)') ' DOCTOR DEGRADED: NCCL peer-to-peer is unsafe here; edc will run on the SHM'
+    write(out, '(a)') ' transport (correct, slower) until the platform is fixed and edc_doctor --reset'
+    write(out, '(a)') ' is run. For launchers: eval "$(edc_doctor --export)".'
+    call print_remedy(out)
+    exit_code = EXIT_DEGRADED
+  else
+    write(out, '(a)') ' DOCTOR PASS: this machine is ready for multi-GPU production.'
+  end if
+
+  if (export_mode) call print_exports()
+  if (json_mode) call print_json()
+  if (exit_code /= 0) stop exit_code
+
+contains
+
+  subroutine print_remedy(u)
+    integer, intent(in) :: u
+    write(u, '(a)') ' Remedy: disable the IOMMU and ACS for the GPU slots —'
+    write(u, '(a)') '   BIOS: IOMMU off (or passthrough) and ACS / ARI forwarding off on the GPU root ports;'
+    if (index(iommu, 'AMD') > 0) then
+      write(u, '(a)') '   kernel: iommu=pt amd_iommu=off; module option nvidia_uvm uvm_disable_iommu=1;'
+    else if (index(iommu, 'Intel') > 0) then
+      write(u, '(a)') '   kernel: iommu=pt intel_iommu=off (or on with pt); module option nvidia_uvm uvm_disable_iommu=1;'
+    else
+      write(u, '(a)') '   kernel: iommu=pt plus the vendor switch (amd_iommu=off / intel_iommu=off);'
+    end if
+    write(u, '(a)') '   then reboot and run edc_doctor --reset.'
+  end subroutine print_remedy
+
+  subroutine print_exports()
+    !! stdout only: the environment a launcher script should export.
+    if (degraded .or. failed) print '(a)', 'export NCCL_P2P_DISABLE=1'
+    if (topo%ndevices > 1 .and. (tier == TIER_PCIE_SWITCH .or. tier == TIER_PCIE_HOSTBRIDGE)) &
+      print '(a)', 'export NCCL_MIN_NCHANNELS=8'
+  end subroutine print_exports
+
+  subroutine print_json()
+    character(:), allocatable :: verdict_txt
+    if (failed) then
+      verdict_txt = 'FAIL'
+    else if (degraded) then
+      verdict_txt = 'DEGRADED'
+    else
+      verdict_txt = 'PASS'
+    end if
+    print '(a)', '{'
+    print '(a,a,a)',  '  "verdict": "', verdict_txt, '",'
+    print '(a,a,a)',  '  "library": "', EDC_VERSION_STRING, '",'
+    print '(a,i0,a)', '  "nccl_version_code": ', ver, ','
+    print '(a,i0,a)', '  "cuda_driver": ', drv, ','
+    print '(a,i0,a)', '  "devices": ', topo%ndevices, ','
+    print '(a,a,a)',  '  "tier": "', tier_name(tier), '",'
+    print '(a,a,a)',  '  "p2p_verdict": "', host_verdict_name(hv%verdict), '",'
+    print '(a,a,a)',  '  "peercopy_ok": ', merge('true ', 'false', hv%peercopy_ok), ','
+    print '(a,f0.2,a)', '  "ring64_gbs": ', max(hv%ring64_gbs, -1.0), ','
+    print '(a,f0.2,a)', '  "busbw_gbs": ', max(hv%busbw_gbs, -1.0), ','
+    print '(a,a,a)',  '  "iommu": "', iommu, '",'
+    print '(a,a,a)',  '  "kernel_cmdline_flags": "', cmdline, '",'
+    print '(a,a,a)',  '  "acs": "', acs_summary, '",'
+    print '(a,i0,a)', '  "xid_events": ', xid_count, ','
+    print '(a,a,a)',  '  "signature": "', sig, '"'
+    print '(a)', '}'
+  end subroutine print_json
+
+  ! ---------------------------------------------------------- platform readers
+
+  function cpu_model() result(s)
+    character(:), allocatable :: s
+    character(256) :: line
+    integer :: u, ios
+    s = 'unknown'
+    open(newunit=u, file='/proc/cpuinfo', status='old', action='read', iostat=ios)
+    if (ios /= 0) return
+    do
+      read(u, '(a)', iostat=ios) line
+      if (ios /= 0) exit
+      if (index(line, 'model name') == 1) then
+        s = trim(adjustl(line(index(line, ':')+1:)))
+        exit
+      end if
+    end do
+    close(u)
+  end function cpu_model
+
+  function iommu_state() result(s)
+    character(:), allocatable :: s
+    logical :: ex
+    inquire(file='/sys/class/iommu/ivhd0', exist=ex)
+    if (ex) then
+      s = 'AMD IOMMU active (/sys/class/iommu/ivhd*)'
+      return
+    end if
+    inquire(file='/sys/class/iommu/dmar0', exist=ex)
+    if (ex) then
+      s = 'Intel IOMMU active (/sys/class/iommu/dmar*)'
+      return
+    end if
+    s = 'no IOMMU units in /sys/class/iommu (off, passthrough without units, or unsupported)'
+  end function iommu_state
+
+  function cmdline_flags() result(s)
+    !! The IOMMU-related tokens of /proc/cmdline, or 'none'.
+    character(:), allocatable :: s
+    character(4096) :: line
+    integer :: u, ios, p, q
+    s = ''
+    line = ''
+    open(newunit=u, file='/proc/cmdline', status='old', action='read', iostat=ios)
+    if (ios == 0) then
+      read(u, '(a)', iostat=ios) line
+      close(u)
+    end if
+    p = 1
+    do while (p <= len_trim(line))
+      q = index(line(p:), ' ')
+      if (q == 0) then
+        q = len_trim(line) + 1
+      else
+        q = p + q - 1
+      end if
+      if (index(line(p:q-1), 'iommu') > 0) then
+        if (len(s) > 0) s = s//' '
+        s = s//line(p:q-1)
+      end if
+      p = q + 1
+    end do
+    if (len(s) == 0) s = 'none (no iommu= / amd_iommu= / intel_iommu= token)'
+  end function cmdline_flags
+
+  function uvm_param() result(s)
+    character(:), allocatable :: s
+    character(64) :: line
+    integer :: u, ios
+    logical :: ex
+    inquire(file='/sys/module/nvidia_uvm/parameters/uvm_disable_iommu', exist=ex)
+    if (.not. ex) then
+      s = 'not exposed by this driver'
+      return
+    end if
+    open(newunit=u, file='/sys/module/nvidia_uvm/parameters/uvm_disable_iommu', status='old', &
+         action='read', iostat=ios)
+    if (ios /= 0) then
+      s = 'unreadable'
+      return
+    end if
+    read(u, '(a)', iostat=ios) line
+    close(u)
+    s = trim(adjustl(line))
+  end function uvm_param
+
+  function acs_report(u) result(summary)
+    !! ACS control on each GPU's upstream bridge, via sysfs + setpci.
+    !! Extended config space needs root: report 'unknown' otherwise.
+    integer, intent(in) :: u
+    character(:), allocatable :: summary
+    type(cudaDeviceProp) :: prop
+    character(32) :: bdf
+    character(:), allocatable :: tmp, bridge, ctl
+    character(256) :: line
+    integer :: i, istat, unit, ios, slash, rcode
+    summary = ''
+    tmp = scratch_path('edc_doctor_acs.txt')
+    do i = 1, topo%ndevices
+      istat = cudaGetDeviceProperties(prop, topo%devs(i))
+      if (istat /= cudaSuccess) cycle
+      write(bdf, '(z4.4,a,z2.2,a,z2.2,a)') prop%pciDomainID, ':', prop%pciBusID, ':', prop%pciDeviceID, '.0'
+      call to_lower(bdf)
+      ! the bridge above the GPU = the parent directory of the GPU's sysfs path
+      call execute_command_line('readlink -f /sys/bus/pci/devices/'//trim(bdf)//' > '// &
+        shell_squote(tmp)//' 2>/dev/null', exitstat=rcode)
+      line = ''
+      open(newunit=unit, file=tmp, status='old', action='read', iostat=ios)
+      if (ios == 0) then
+        read(unit, '(a)', iostat=ios) line
+        close(unit)
+      end if
+      bridge = 'unknown'
+      if (len_trim(line) > 0) then
+        slash = index(trim(line), '/', back=.true.)
+        if (slash > 1) then
+          bridge = line(1:slash-1)
+          slash = index(bridge, '/', back=.true.)
+          if (slash > 0) bridge = bridge(slash+1:)
+        end if
+      end if
+      ctl = 'unknown (rerun as root for the ACS control bits)'
+      ! Extended config space is readable only by root: an unprivileged
+      ! setpci reports "not found" for a capability that IS there.
+      if (bridge /= 'unknown' .and. index(bridge, 'pci') /= 1 .and. c_geteuid() == 0) then
+        call execute_command_line('setpci -s '//bridge//' ECAP_ACS+6.w > '//shell_squote(tmp)// &
+          ' 2>&1', exitstat=rcode)
+        line = ''
+        open(newunit=unit, file=tmp, status='old', action='read', iostat=ios)
+        if (ios == 0) then
+          read(unit, '(a)', iostat=ios) line
+          close(unit)
+        end if
+        if (rcode == 0 .and. len_trim(line) > 0 .and. verify(trim(adjustl(line)), '0123456789abcdefABCDEF') == 0) then
+          if (trim(adjustl(line)) == '0000') then
+            ctl = 'ACSCtl 0x0000 (disabled: P2P stays below the root complex)'
+          else
+            ctl = 'ACSCtl 0x'//trim(adjustl(line))//' (ENABLED: P2P is redirected through the root complex; disable ACS)'
+          end if
+        else if (index(line, 'not found') > 0) then
+          ctl = 'no ACS capability on this bridge'
+        end if
+      end if
+      write(u, '(a,i0,a,a,a,a,a,a)') '   acs dev ', topo%devs(i), ' (', trim(bdf), ' via bridge ', bridge, '): ', ctl
+      if (len(summary) > 0) summary = summary//'; '
+      summary = summary//'dev '//trim(bdf)//': '//ctl
+    end do
+    if (.not. file_unlink(tmp)) continue
+  end function acs_report
+
+  function xid_lines() result(count)
+    !! Number of Xid lines dmesg reports, -1 when dmesg is not readable.
+    integer :: count
+    character(:), allocatable :: tmp
+    character(32) :: line
+    integer :: unit, ios, rcode
+    count = -1
+    tmp = scratch_path('edc_doctor_xid.txt')
+    call execute_command_line('dmesg 2>/dev/null | grep -c "NVRM: Xid" > '//shell_squote(tmp)// &
+      ' 2>/dev/null; dmesg >/dev/null 2>&1', exitstat=rcode)
+    if (rcode /= 0) then
+      if (.not. file_unlink(tmp)) continue
+      return
+    end if
+    open(newunit=unit, file=tmp, status='old', action='read', iostat=ios)
+    if (ios == 0) then
+      read(unit, '(a)', iostat=ios) line
+      close(unit)
+      if (ios == 0) read(line, *, iostat=ios) count
+      if (ios /= 0) count = -1
+    end if
+    if (.not. file_unlink(tmp)) continue
+  end function xid_lines
+
+  ! ---------------------------------------------------------- helpers
+
+  function scratch_path(name) result(p)
+    character(*), intent(in) :: name
+    character(:), allocatable :: p, tmpdir
+    character(16) :: pidtxt
+    tmpdir = env_value('TMPDIR')
+    if (len_trim(tmpdir) == 0) tmpdir = '/tmp'
+    write(pidtxt, '(i0)') c_getpid()
+    p = tmpdir//'/'//name//'.'//trim(pidtxt)
+  end function scratch_path
+
+  subroutine echo_file(path, u, prefix)
+    character(*), intent(in) :: path, prefix
+    integer,      intent(in) :: u
+    character(512) :: line
+    integer :: unit, ios
+    open(newunit=unit, file=path, status='old', action='read', iostat=ios)
+    if (ios /= 0) return
+    do
+      read(unit, '(a)', iostat=ios) line
+      if (ios /= 0) exit
+      write(u, '(a,a)') prefix, trim(line)
+    end do
+    close(unit)
+  end subroutine echo_file
+
+  subroutine to_lower(s)
+    character(*), intent(inout) :: s
+    integer :: i
+    do i = 1, len_trim(s)
+      if (s(i:i) >= 'A' .and. s(i:i) <= 'Z') s(i:i) = achar(iachar(s(i:i)) + 32)
+    end do
+  end subroutine to_lower
+
+end program doctor
